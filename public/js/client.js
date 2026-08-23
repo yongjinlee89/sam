@@ -84,6 +84,8 @@ state.socket.on("lobby:rooms", (rooms) => {
 
 state.socket.on("room:state", (room) => {
   state.roomId = room.id;
+  // 음성 참가자/음소거 상태가 여기 실려 온다 — 음성 UI 가 이 스냅샷을 읽는다.
+  state.room = room;
   document.getElementById("roomId").textContent = room.id;
   const wrap = document.getElementById("roomPlayers");
   wrap.innerHTML = "";
@@ -100,7 +102,10 @@ state.socket.on("room:state", (room) => {
   const isHost = hostId === state.playerId;
   const hc = document.getElementById("hostControls");
   if (hc) hc.style.display = isHost ? "" : "none";
-  showScreen("room");
+  // 게임이 시작된 뒤에도 room:state 는 계속 날아온다 (참가자 이탈, 음성 참가/음소거).
+  // 그때마다 화면을 대기실로 되돌리면 플레이 중에 튕겨 나간다 — 시작 전에만 전환한다.
+  if (!room.started) showScreen("room");
+  if (state.renderVoice) state.renderVoice();
 });
 
 state.socket.on("game:start", () => {

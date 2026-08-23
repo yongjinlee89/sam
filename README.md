@@ -143,8 +143,43 @@ public/
   js/client.js     소켓, 화면 전환, 명령 송신
   js/renderer.js   캔버스 렌더링 (지형·부대·시야)
   js/input.js      마우스/터치(핀치 줌 포함)
-  js/ui.js         HUD, 부대 정보, 명령 버튼
+  js/ui.js         HUD, 부대 정보, 명령 버튼, 계략/외교/음성 UI
+  js/voice.js      음성 채팅 (WebRTC 메시, 시그널링은 Socket.IO)
 ```
+
+## 음성 채팅
+
+멀티 플레이 중 서로 통화할 수 있습니다. **WebRTC P2P 풀메시**라 서버는 offer/answer/ICE 만 중계하고 음성은 플레이어끼리 직접 주고받습니다 — 미디어 서버(SFU)가 없으므로 Render 무료 플랜이나 HF Spaces 같은 단일 인스턴스에서도 그대로 동작합니다. 방 인원이 최대 5명이라 각자 최대 4연결이면 충분합니다.
+
+- **대기실**: 참가자 목록 아래 [음성 참가] 버튼
+- **게임 중**: HUD 우측 🎙 버튼 → 참가 / 마이크 끄기 / 소리 끄기
+- 말하는 사람은 목록에서 초록 점으로 표시되고, HUD 버튼도 초록으로 바뀝니다
+- 마이크 상태는 모두에게 공유됩니다 (🔇 음소거 표시)
+
+### ⚠ 반드시 https 로 접속해야 합니다
+
+브라우저는 **보안 컨텍스트(https 또는 localhost)** 에서만 마이크를 엽니다. 같은 Wi-Fi에서 `http://192.168.x.x:3000` 으로 접속하면 게임은 되지만 **음성은 브라우저가 원천 차단합니다** (화면에 안내가 표시됩니다).
+
+| 접속 방법 | 음성 |
+|---|---|
+| `http://localhost:3000` (서버 PC) | ✅ |
+| `http://192.168.x.x:3000` (같은 Wi-Fi 휴대폰) | ❌ 브라우저가 마이크 차단 |
+| `start.ps1` 이 띄우는 Cloudflare 터널 (`https://…trycloudflare.com`) | ✅ |
+| Render / HF Spaces 배포 주소 (https) | ✅ |
+
+즉 휴대폰과 함께 음성을 쓰려면 `start.ps1` 로 터널을 띄우거나 배포 주소로 접속하세요.
+
+### TURN 서버 (선택)
+
+기본은 공개 STUN 만 사용합니다. 같은 Wi-Fi나 일반적인 가정용 공유기 환경에서는 이것으로 연결되지만, 양쪽 모두 symmetric NAT(회사망·일부 LTE)이면 P2P가 뚫리지 않습니다. 그때는 환경변수로 TURN 을 지정하세요.
+
+```
+TURN_URL=turn:turn.example.com:3478
+TURN_USERNAME=user
+TURN_PASSWORD=secret
+```
+
+`TURN_URL` 은 쉼표로 여러 개를 넣을 수 있습니다. 연결에 실패하면 화면에 "NAT 통과 불가 — TURN 서버 필요" 가 표시됩니다.
 
 ## 검증
 

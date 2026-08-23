@@ -308,3 +308,35 @@ button.ghost:hover { background: #1f1812; }
   background: #1a1410; border: 1px solid #b07a3a; border-radius: 4px;
 }
 .diplo-prop .acts { display: flex; gap: 6px; margin-top: 6px; }
+
+/* === 음성 채팅 ========================================================== */
+
+.voice-box { margin-top: 10px; }
+.voice-ctl { display: flex; gap: 6px; flex-wrap: wrap; }
+.voice-ctl button { flex: 1 1 auto; min-width: 92px; padding: 7px 8px; font-size: 12px; }
+.voice-ctl button[disabled] { opacity: .5; pointer-events: none; }
+.voice-err {
+  margin-top: 6px; padding: 7px 9px;
+  background: #2a1512; border: 1px solid #6b2a1f; border-radius: 4px;
+  color: #ffb0a0; font-size: 11px; line-height: 1.5;
+}
+.voice-list { margin-top: 8px; }
+.voice-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 9px; margin-bottom: 4px;
+  background: #0e0a08; border: 1px solid #2a1f16; border-radius: 4px;
+}
+.voice-row.idle { opacity: .55; }
+/* 누가 말하는지 안 보이면 5명이 동시에 말할 때 대화가 엉킨다. */
+.voice-row .dot {
+  width: 9px; height: 9px; border-radius: 50%; flex: none;
+  background: #4a3a2a; transition: background .12s, box-shadow .12s;
+}
+.voice-row.speaking .dot { background: #7fd07f; box-shadow: 0 0 0 3px rgba(127,208,127,.28); }
+.voice-row.speaking { border-color: #4a6b45; }
+.voice-row .nm { flex: 1; font-size: 13px; font-weight: 600; color: #e9c779; }
+.voice-row .st { font-size: 11px; color: #9a8868; }
+.voice-row .st.bad { color: #ff8866; }
+
+#btnVoice.active { background: #6b3f1f; color: #f0d999; }
+#btnVoice.speaking { background: #3f6b3a; color: #d9f0c9; }

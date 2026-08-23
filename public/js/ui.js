@@ -1036,6 +1036,101 @@ function refreshDiploModal() {
   }
 }
 
+// === 음성 채팅 UI =========================================================
+// 같은 마크업을 대기실(#voiceRoom)과 게임 중 모달(#voiceGame) 두 곳에 그린다.
+// 참가자 목록은 서버가 room:state 로 내려주는 voice 상태(state.room)를 읽는다.
+$("btnVoice").onclick = () => {
+  $("voiceModal").classList.remove("hidden");
+  renderVoice();
+};
+$("btnVoiceClose").onclick = () => $("voiceModal").classList.add("hidden");
+
+function voiceBoxHTML() {
+  const V = state.voice;
+  if (!V) return "";
+  const room = state.room;
+  const humans = room ? room.players.filter((p) => !p.isBot) : [];
+  const reason = V.unsupportedReason();
+
+  let head;
+  if (reason) {
+    head = `<div class="voice-err">🎙 사용 불가 — ${reason}</div>`;
+  } else {
+    const joinLabel = V.connecting ? "연결 중…" : (V.active ? "나가기" : "음성 참가");
+    head = `<div class="voice-ctl">`
+      + `<button data-vc="toggle" class="${V.active ? "ghost" : ""}"${V.connecting ? " disabled" : ""}>${joinLabel}</button>`
+      + (V.active
+        ? `<button data-vc="mute" class="${V.muted ? "" : "ghost"}">${V.muted ? "🔇 마이크 꺼짐" : "🎙 마이크 켜짐"}</button>`
+          + `<button data-vc="deafen" class="${V.deafened ? "" : "ghost"}">${V.deafened ? "🔈 소리 꺼짐" : "🔊 소리 켜짐"}</button>`
+        : "")
+      + `</div>`;
+    if (V.error) head += `<div class="voice-err">${V.error}</div>`;
+  }
+
+  let rows = "";
+  for (const p of humans) {
+    const mine = p.id === state.playerId;
+    const inVoice = p.voice && p.voice.on;
+    const speaking = inVoice && !((mine ? V.muted : p.voice.muted)) && V.isSpeaking(p.id);
+    let statusTxt, statusCls = "";
+    if (!inVoice) { statusTxt = "미참가"; statusCls = "off"; }
+    else if (mine) { statusTxt = V.muted ? "내 마이크 꺼짐" : "통화 중"; }
+    else {
+      const st = V.peerStatus(p.id);
+      statusTxt = st === "connected" ? (p.voice.muted ? "음소거" : "통화 중")
+        : st === "failed" ? "연결 실패"
+        : V.active ? "연결 중…" : "참가 중";
+      if (st === "failed") statusCls = "bad";
+    }
+    rows += `<div class="voice-row${speaking ? " speaking" : ""}${inVoice ? "" : " idle"}">`
+      + `<span class="dot"></span>`
+      + `<span class="nm">${p.name}${mine ? " (나)" : ""}</span>`
+      + `<span class="st ${statusCls}">${(inVoice && ((mine && V.muted) || (!mine && p.voice.muted))) ? "🔇 " : ""}${statusTxt}</span>`
+      + `</div>`;
+  }
+  if (!rows) rows = `<div class="muted small">참가자가 없습니다</div>`;
+  return head + `<div class="voice-list">${rows}</div>`;
+}
+
+function bindVoiceBox(el) {
+  el.querySelectorAll("[data-vc]").forEach((b) => {
+    b.onclick = () => {
+      const V = state.voice;
+      if (b.dataset.vc === "toggle") V.toggle();
+      else if (b.dataset.vc === "mute") V.toggleMute();
+      else if (b.dataset.vc === "deafen") V.toggleDeafen();
+    };
+  });
+}
+
+function renderVoice() {
+  const V = state.voice;
+  if (!V) return;
+  const html = voiceBoxHTML();
+  for (const id of ["voiceRoom", "voiceGame"]) {
+    const el = $(id);
+    if (!el) continue;
+    // 눌리는 순간 innerHTML 을 갈아치우면 click 이 유실된다 (_pressActive 주석 참고).
+    if (_pressActive) continue;
+    el.innerHTML = html;
+    bindVoiceBox(el);
+  }
+  // HUD 버튼: 참가 인원 수 + 내 마이크 상태 + 말하는 사람 있으면 초록.
+  const btn = $("btnVoice");
+  if (btn) {
+    const room = state.room;
+    const n = room ? room.players.filter((p) => !p.isBot && p.voice && p.voice.on).length : 0;
+    btn.textContent = V.active ? (V.muted ? "🔇" : "🎙") + " " + n : "🎙";
+    const anySpeaking = room
+      ? room.players.some((p) => !p.isBot && p.voice && p.voice.on && V.isSpeaking(p.id))
+      : false;
+    btn.classList.toggle("speaking", !!anySpeaking);
+    btn.classList.toggle("active", !!V.active);
+  }
+}
+state.renderVoice = renderVoice;
+renderVoice();
+
 // Auto-refresh open modals on every state update.
 const _origUpdate = state.updateUI;
 state.updateUI = function () {

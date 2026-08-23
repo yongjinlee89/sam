@@ -56,6 +56,7 @@
   <div class="panel">
     <h2>대기실 <span id="roomId" class="muted small"></span></h2>
     <div id="roomPlayers"></div>
+    <div id="voiceRoom" class="voice-box"></div>
     <div class="row">
       <button id="btnReady">준비</button>
       <button id="btnLeave" class="ghost">나가기</button>
@@ -83,6 +84,7 @@
       <button id="btnArmies" class="ghost">군사</button>
       <button id="btnEmpire" class="ghost">황제</button>
       <button id="btnDiplo" class="ghost">외교<span id="diploBadge" class="badge hidden">0</span></button>
+      <button id="btnVoice" class="ghost" title="음성 채팅">🎙</button>
       <button class="speed" data-speed="0">⏸</button>
       <button class="speed" data-speed="10">1x</button>
       <button class="speed" data-speed="20">2x</button>
@@ -289,6 +291,22 @@
     </div>
   </div>
 
+  <!-- Voice chat modal -->
+  <div id="voiceModal" class="overlay hidden">
+    <div class="panel" style="width: min(460px, 94vw);">
+      <h2>음성 채팅</h2>
+      <div id="voiceGame" class="voice-box"></div>
+      <p class="muted small" style="margin-top:10px">
+        서버를 거치지 않는 P2P(WebRTC) 통화입니다. 마이크는 https 주소에서만 열립니다 —
+        같은 Wi-Fi의 <code>http://192.168…</code> 주소로는 브라우저가 마이크를 막습니다.
+        <code>start.ps1</code> 이 띄우는 Cloudflare 터널 주소나 배포된 https 주소를 쓰세요.
+      </p>
+      <div class="row">
+        <button id="btnVoiceClose">닫기</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="hidden"></div>
 
   <div id="hud-bottom">
@@ -307,6 +325,7 @@
 <script src="/js/client.js?v=20260823"></script>
 <script src="/js/renderer.js?v=20260823"></script>
 <script src="/js/input.js?v=20260823"></script>
+<script src="/js/voice.js?v=20260823"></script>
 <script src="/js/ui.js?v=20260823"></script>
 </body>
 </html>

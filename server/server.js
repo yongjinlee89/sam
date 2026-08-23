@@ -78,6 +78,7 @@ function leaveRoom(socket) {
   if (idx >= 0) {
     const p = room.players[idx];
     if (p._reconnectTimer) { clearTimeout(p._reconnectTimer); p._reconnectTimer = null; }
+    dropFromVoice(room, p); // 남은 참가자들이 P2P 연결을 정리할 수 있게 알린다
     room.players.splice(idx, 1);
   }
   const humans = room.players.filter((p) => !p.isBot && (p.socketId || p.disconnected));
@@ -144,9 +145,54 @@ function roomPublic(room) {
       faction: p.faction,
       ready: p.ready,
       isBot: !!p.isBot,
+      // 음성 채팅 상태 — 누가 들어와 있고 누가 마이크를 껐는지.
+      voice: { on: !!(p.voice && p.voice.on), muted: !!(p.voice && p.voice.muted) },
     })),
     started: !!room.game,
   };
+}
+
+// === 음성 채팅 (WebRTC 메시) ===============================================
+// 사람은 방당 최대 5명(MAX_HUMANS)이라 P2P 풀메시로 충분하다 — 각자 최대 4개
+// 연결. 미디어 서버(SFU)를 두지 않으므로 Render 무료 플랜/HF Spaces 같은
+// 단일 인스턴스 호스팅에서도 그대로 돌아간다. 서버는 오디오를 만지지 않고
+// offer/answer/ICE 만 중계한다.
+//
+// TURN 은 선택이다. 같은 Wi-Fi나 대부분의 가정용 NAT에서는 STUN 만으로 연결되지만,
+// 양쪽이 symmetric NAT(회사망·일부 LTE)이면 중계 서버가 필요하다.
+function iceServers() {
+  const list = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }];
+  if (process.env.TURN_URL) {
+    list.push({
+      urls: process.env.TURN_URL.split(",").map((s) => s.trim()).filter(Boolean),
+      username: process.env.TURN_USERNAME || undefined,
+      credential: process.env.TURN_PASSWORD || undefined,
+    });
+  }
+  return list;
+}
+
+// socket → { room, player }. 음성 이벤트는 전부 이걸 거쳐 방 안에서만 중계된다.
+function contextOf(socket) {
+  const roomId = socketRoom.get(socket.id);
+  const room = roomId ? rooms.get(roomId) : null;
+  if (!room) return null;
+  const player = room.players.find((p) => p.socketId === socket.id);
+  return player ? { room, player } : null;
+}
+
+function voicePeers(room, exceptId) {
+  return room.players
+    .filter((p) => !p.isBot && p.socketId && p.voice && p.voice.on && p.id !== exceptId)
+    .map((p) => ({ id: p.id, name: p.name, muted: !!p.voice.muted }));
+}
+
+// 음성에서 빠질 때(나가기·연결 끊김·방 이탈) 남은 참가자에게 알린다.
+function dropFromVoice(room, player) {
+  if (!player.voice || !player.voice.on) return;
+  player.voice.on = false;
+  player.voice.muted = false;
+  io.to(room.id).emit("voice:peer-left", { id: player.id });
 }
 
 function startGame(room) {
@@ -401,7 +447,55 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("disconnect", () => handleDisconnect(socket));
+  // --- 음성 채팅 시그널링 -------------------------------------------------
+  // 참가하면 "지금 들어와 있는 사람 목록"을 받는다. 새로 들어온 쪽이 기존
+  // 참가자 전원에게 offer 를 보내고, 기존 참가자는 answer 만 한다 — 서버가
+  // 이벤트를 순차 처리하므로 이 규칙만으로 동시 offer(glare)가 생기지 않는다.
+  socket.on("voice:join", (_payload, ack) => {
+    const ctx = contextOf(socket);
+    if (!ctx) return ack && ack({ ok: false, msg: "방에 참가한 뒤 이용할 수 있습니다" });
+    const { room, player } = ctx;
+    if (!player.voice) player.voice = { on: false, muted: false };
+    const peers = voicePeers(room, player.id);
+    player.voice.on = true;
+    player.voice.muted = false;
+    socket.to(room.id).emit("voice:peer-joined", { id: player.id, name: player.name });
+    io.to(room.id).emit("room:state", roomPublic(room));
+    if (typeof ack === "function") ack({ ok: true, peers, iceServers: iceServers(), you: player.id });
+  });
+
+  socket.on("voice:leave", () => {
+    const ctx = contextOf(socket);
+    if (!ctx) return;
+    dropFromVoice(ctx.room, ctx.player);
+    io.to(ctx.room.id).emit("room:state", roomPublic(ctx.room));
+  });
+
+  socket.on("voice:mute", ({ muted }) => {
+    const ctx = contextOf(socket);
+    if (!ctx || !ctx.player.voice) return;
+    ctx.player.voice.muted = !!muted;
+    io.to(ctx.room.id).emit("voice:peer-state", { id: ctx.player.id, muted: !!muted });
+    io.to(ctx.room.id).emit("room:state", roomPublic(ctx.room));
+  });
+
+  // offer / answer / ICE candidate 중계. 페이로드는 그대로 통과시키되 수신자는
+  // 반드시 같은 방의 살아 있는 참가자여야 한다.
+  socket.on("voice:signal", ({ to, data }) => {
+    const ctx = contextOf(socket);
+    if (!ctx || !to || !data) return;
+    const target = ctx.room.players.find((p) => p.id === to && !p.isBot && p.socketId);
+    if (!target) return;
+    const sock = io.sockets.sockets.get(target.socketId);
+    if (!sock) return;
+    sock.emit("voice:signal", { from: ctx.player.id, data });
+  });
+
+  socket.on("disconnect", () => {
+    const ctx = contextOf(socket);
+    if (ctx) dropFromVoice(ctx.room, ctx.player);
+    handleDisconnect(socket);
+  });
 });
 
 server.listen(PORT, () => {
