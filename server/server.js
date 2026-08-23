@@ -1,0 +1,404 @@
+"use strict";
+
+const path = require("path");
+const http = require("http");
+const express = require("express");
+const { Server } = require("socket.io");
+
+const { createGame, applyOrder } = require("./game");
+const { runBotAI } = require("./ai");
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: "*" },
+  // Mobile browsers freeze background tabs when the screen turns off, so the
+  // socket stops responding to pings. Bump the timeout so we don't drop them
+  // on a normal "phone in pocket" lock-screen pause. The reconnection grace
+  // period below also covers the case where the OS does eventually close the
+  // socket — the player keeps their slot and resumes seamlessly.
+  pingInterval: 15000,
+  pingTimeout: 60000,
+});
+
+const PUBLIC_DIR = path.join(__dirname, "..", "public");
+app.use(express.static(PUBLIC_DIR));
+
+const PORT = process.env.PORT || 3000;
+
+const MAX_PLAYERS = 11;       // total room (humans + bots)
+const MAX_HUMANS = 5;         // multi cap on actual people
+const MAX_AI_SOLO = 10;
+const FACTION_COLORS = [
+  "#d94a3a", // red
+  "#3a78d9", // blue
+  "#3aa84a", // green
+  "#d9a83a", // yellow
+  "#9c4ad9", // purple
+  "#3ad9c4", // teal
+  "#d96fa8", // pink
+  "#a8d93a", // lime
+  "#d97a3a", // orange
+  "#7a7a7a", // grey
+  "#dca8ff", // lilac
+];
+const BOT_NAMES = [
+  "조조", "유비", "손권", "원소", "동탁",
+  "마등", "공손찬", "여포", "원술", "유표",
+  "장로", "유장",
+];
+
+// Lobby + room state
+const rooms = new Map(); // roomId -> { id, players: [{id,name,faction,ready,socketId,isBot}], game, tickHandle }
+const socketRoom = new Map(); // socketId -> roomId
+
+function publicRoomList() {
+  return Array.from(rooms.values()).map((r) => ({
+    id: r.id,
+    players: r.players.map((p) => ({ name: p.name, faction: p.faction, ready: p.ready })),
+    started: !!r.game,
+  }));
+}
+
+function broadcastLobby() {
+  io.to("lobby").emit("lobby:rooms", publicRoomList());
+}
+
+function leaveRoom(socket) {
+  const roomId = socketRoom.get(socket.id);
+  if (!roomId) return;
+  const room = rooms.get(roomId);
+  socketRoom.delete(socket.id);
+  socket.leave(roomId);
+  if (!room) return;
+  const idx = room.players.findIndex((p) => p.socketId === socket.id);
+  if (idx >= 0) {
+    const p = room.players[idx];
+    if (p._reconnectTimer) { clearTimeout(p._reconnectTimer); p._reconnectTimer = null; }
+    room.players.splice(idx, 1);
+  }
+  const humans = room.players.filter((p) => !p.isBot && (p.socketId || p.disconnected));
+  if (humans.length === 0) {
+    if (room.tickHandle) clearInterval(room.tickHandle);
+    rooms.delete(roomId);
+  } else {
+    io.to(roomId).emit("room:state", roomPublic(room));
+  }
+  broadcastLobby();
+}
+
+// Grace period for an in-game disconnect. The player keeps their slot and the
+// game keeps running (their armies obey existing delegations) until they either
+// rejoin or the grace expires.
+const RECONNECT_GRACE_MS = 5 * 60 * 1000;
+
+function handleDisconnect(socket) {
+  const roomId = socketRoom.get(socket.id);
+  if (!roomId) return;
+  const room = rooms.get(roomId);
+  if (!room) { socketRoom.delete(socket.id); return; }
+  const player = room.players.find((p) => p.socketId === socket.id);
+  if (!player) { socketRoom.delete(socket.id); return; }
+  socketRoom.delete(socket.id);
+  socket.leave(roomId);
+  if (!room.game) {
+    // No game in progress yet — drop them from lobby slot immediately.
+    const idx = room.players.indexOf(player);
+    if (idx >= 0) room.players.splice(idx, 1);
+    const humans = room.players.filter((p) => !p.isBot);
+    if (humans.length === 0) { rooms.delete(room.id); }
+    else { io.to(room.id).emit("room:state", roomPublic(room)); }
+    broadcastLobby();
+    return;
+  }
+  // In-game: hold the slot, schedule cleanup after grace.
+  player.socketId = null;
+  player.disconnected = true;
+  player.disconnectedAt = Date.now();
+  if (player._reconnectTimer) clearTimeout(player._reconnectTimer);
+  player._reconnectTimer = setTimeout(() => {
+    if (player.socketId) return; // reconnected in time
+    const idx = room.players.indexOf(player);
+    if (idx >= 0) room.players.splice(idx, 1);
+    const stillHumanLive = room.players.some((p) => !p.isBot && p.socketId);
+    if (!stillHumanLive) {
+      if (room.tickHandle) clearInterval(room.tickHandle);
+      rooms.delete(room.id);
+    } else {
+      io.to(room.id).emit("room:state", roomPublic(room));
+    }
+    broadcastLobby();
+  }, RECONNECT_GRACE_MS);
+  io.to(room.id).emit("room:state", roomPublic(room));
+}
+
+function roomPublic(room) {
+  return {
+    id: room.id,
+    players: room.players.map((p) => ({
+      id: p.id,
+      name: p.name,
+      faction: p.faction,
+      ready: p.ready,
+      isBot: !!p.isBot,
+    })),
+    started: !!room.game,
+  };
+}
+
+function startGame(room) {
+  if (room.game) return;
+  if (room.players.length < 2) return;
+  if (!room.players.every((p) => p.ready || p.isBot)) return;
+
+  const factions = room.players.map((p, i) => ({
+    id: p.id,
+    name: p.name,
+    color: FACTION_COLORS[i] || "#888888",
+    home: null, // capital placement is randomized in createGame
+    isBot: !!p.isBot,
+  }));
+
+  // 2026-05 grand update: map area ×5 (400×250 → 900×560). Wire cost is held
+  // down by RLE-compressed vis + palette-encoded tiles (see buildView); render
+  // cost by chunked terrain on the client.
+  room.game = createGame({
+    width: 900, height: 560, factions,
+    botDifficulty: room.botDifficulty || "normal",
+  });
+
+  // Tick loop: 10 ticks/sec for sim accuracy; broadcast snapshots at 5 Hz.
+  // Decoupling matters because buildView (vision mask + serialization) is the heaviest
+  // per-tick cost — running it every tick saturates the event loop and starves incoming
+  // socket messages, making button presses feel laggy.
+  const TICK_MS = 100;
+  const SNAPSHOT_MS = 200;
+  let lastSent = 0;
+  room.tickHandle = setInterval(() => {
+    if (!room.game) return;
+    room.game.tick(TICK_MS);
+    for (const p of room.players) {
+      if (p.isBot) runBotAI(room.game, p.id);
+    }
+    const now = Date.now();
+    if (now - lastSent >= SNAPSHOT_MS - 5) {
+      lastSent = now;
+      for (const p of room.players) {
+        if (!p.socketId) continue;
+        const sock = io.sockets.sockets.get(p.socketId);
+        if (!sock) continue;
+        sock.emit("game:state", room.game.viewFor(p.id));
+      }
+    }
+  }, TICK_MS);
+
+  io.to(room.id).emit("game:start", { roomId: room.id });
+}
+
+io.on("connection", (socket) => {
+  socket.join("lobby");
+  socket.emit("lobby:rooms", publicRoomList());
+
+  socket.on("lobby:list", () => {
+    socket.emit("lobby:rooms", publicRoomList());
+  });
+
+  function makeBot() {
+    const usedNames = new Set();
+    return (room) => {
+      for (const p of room.players) usedNames.add(p.name);
+      const name = BOT_NAMES.find((n) => !usedNames.has(n)) || ("AI " + (room.players.length + 1));
+      return {
+        id: "b" + Math.random().toString(36).slice(2, 8),
+        name,
+        faction: null,
+        ready: true,
+        socketId: null,
+        isBot: true,
+      };
+    };
+  }
+  const newBot = makeBot();
+
+  socket.on("lobby:create-solo", ({ name, aiCount, difficulty }, ack) => {
+    const ai = Math.max(1, Math.min(MAX_AI_SOLO, (aiCount | 0) || 1));
+    const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
+    const roomId = "s" + Math.random().toString(36).slice(2, 8);
+    const player = {
+      id: "p" + Math.random().toString(36).slice(2, 8),
+      name: (name || "지휘관").slice(0, 16),
+      faction: null,
+      ready: true,
+      socketId: socket.id,
+    };
+    const room = {
+      id: roomId, players: [player], game: null, tickHandle: null,
+      botDifficulty: diff,
+    };
+    for (let i = 0; i < ai; i++) room.players.push(newBot(room));
+    rooms.set(roomId, room);
+    socketRoom.set(socket.id, roomId);
+    socket.leave("lobby");
+    socket.join(roomId);
+    if (typeof ack === "function") ack({ roomId, playerId: player.id });
+    io.to(roomId).emit("room:state", roomPublic(room));
+    startGame(room);
+    broadcastLobby();
+  });
+
+  socket.on("lobby:create", ({ name, difficulty }, ack) => {
+    const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
+    const roomId = "r" + Math.random().toString(36).slice(2, 8);
+    const player = {
+      id: "p" + Math.random().toString(36).slice(2, 8),
+      name: (name || "지휘관").slice(0, 16),
+      faction: null,
+      ready: false,
+      socketId: socket.id,
+      isHost: true,
+    };
+    const room = {
+      id: roomId, players: [player], game: null, tickHandle: null,
+      botDifficulty: diff,
+    };
+    rooms.set(roomId, room);
+    socketRoom.set(socket.id, roomId);
+    socket.leave("lobby");
+    socket.join(roomId);
+    if (typeof ack === "function") ack({ roomId, playerId: player.id });
+    io.to(roomId).emit("room:state", roomPublic(room));
+    broadcastLobby();
+  });
+
+  socket.on("lobby:join", ({ roomId, name }, ack) => {
+    const room = rooms.get(roomId);
+    if (!room) return ack && ack({ error: "방이 없습니다" });
+    if (room.game) return ack && ack({ error: "이미 시작됨" });
+    if (room.players.length >= MAX_PLAYERS) return ack && ack({ error: "정원 초과" });
+    const humans = room.players.filter((p) => !p.isBot).length;
+    if (humans >= MAX_HUMANS) return ack && ack({ error: "사람 정원 초과 (최대 " + MAX_HUMANS + "명)" });
+    const player = {
+      id: "p" + Math.random().toString(36).slice(2, 8),
+      name: (name || "지휘관").slice(0, 16),
+      faction: null,
+      ready: false,
+      socketId: socket.id,
+    };
+    room.players.push(player);
+    socketRoom.set(socket.id, roomId);
+    socket.leave("lobby");
+    socket.join(roomId);
+    if (typeof ack === "function") ack({ roomId, playerId: player.id });
+    io.to(roomId).emit("room:state", roomPublic(room));
+    broadcastLobby();
+  });
+
+  socket.on("room:add-bot", () => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room || room.game) return;
+    if (room.players.length >= MAX_PLAYERS) return;
+    // Only host (first human) can add/remove bots.
+    const host = room.players.find((p) => !p.isBot);
+    if (!host || host.socketId !== socket.id) return;
+    room.players.push(newBot(room));
+    io.to(room.id).emit("room:state", roomPublic(room));
+    broadcastLobby();
+  });
+
+  socket.on("room:remove-bot", () => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room || room.game) return;
+    const host = room.players.find((p) => !p.isBot);
+    if (!host || host.socketId !== socket.id) return;
+    for (let i = room.players.length - 1; i >= 0; i--) {
+      if (room.players[i].isBot) { room.players.splice(i, 1); break; }
+    }
+    io.to(room.id).emit("room:state", roomPublic(room));
+    broadcastLobby();
+  });
+
+  socket.on("room:start", () => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room || room.game) return;
+    const host = room.players.find((p) => !p.isBot);
+    if (!host || host.socketId !== socket.id) return;
+    // Host force-start when all human players are ready (bots auto-ready).
+    const humans = room.players.filter((p) => !p.isBot);
+    if (humans.some((p) => !p.ready)) return;
+    if (room.players.length < 2) return;
+    startGame(room);
+  });
+
+  socket.on("room:ready", ({ ready }) => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room) return;
+    const p = room.players.find((pp) => pp.socketId === socket.id);
+    if (!p) return;
+    p.ready = !!ready;
+    io.to(room.id).emit("room:state", roomPublic(room));
+    if (room.players.length >= 2 && room.players.every((pp) => pp.ready)) {
+      startGame(room);
+    }
+  });
+
+  socket.on("room:leave", () => leaveRoom(socket));
+
+  socket.on("game:order", (order) => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room || !room.game) return;
+    const p = room.players.find((pp) => pp.socketId === socket.id);
+    if (!p) return;
+    applyOrder(room.game, p.id, order);
+  });
+
+  socket.on("game:speed", ({ speed }) => {
+    const roomId = socketRoom.get(socket.id);
+    const room = roomId ? rooms.get(roomId) : null;
+    if (!room || !room.game) return;
+    // Both players agree by averaging - simple shared speed for now.
+    room.game.setSpeed(Math.max(0, Math.min(200, +speed || 1)));
+  });
+
+  // Resume an in-game session after the socket reconnects (mobile screen-off,
+  // network blip, browser refresh, etc.). Client supplies the previous roomId
+  // and playerId; server reattaches them to the same slot if it's still alive.
+  socket.on("game:resume", ({ roomId, playerId }, ack) => {
+    const room = rooms.get(roomId);
+    if (!room) return ack && ack({ error: "방이 없습니다" });
+    const player = room.players.find((p) => p.id === playerId && !p.isBot);
+    if (!player) return ack && ack({ error: "플레이어 슬롯이 만료됐습니다" });
+    if (player.socketId && player.socketId !== socket.id) {
+      // Slot has another live socket — refuse so we don't kick the active session.
+      return ack && ack({ error: "이미 다른 기기에서 접속 중" });
+    }
+    if (player._reconnectTimer) {
+      clearTimeout(player._reconnectTimer);
+      player._reconnectTimer = null;
+    }
+    player.socketId = socket.id;
+    player.disconnected = false;
+    socketRoom.set(socket.id, roomId);
+    socket.leave("lobby");
+    socket.join(roomId);
+    if (typeof ack === "function") ack({ ok: true, started: !!room.game });
+    io.to(roomId).emit("room:state", roomPublic(room));
+    if (room.game) {
+      // Force re-send of static map tiles since the client cache was reset on game:start.
+      if (room.game._sentTilesTo) room.game._sentTilesTo.delete(player.id);
+      socket.emit("game:start", { roomId });
+      socket.emit("game:state", room.game.viewFor(player.id));
+    }
+  });
+
+  socket.on("disconnect", () => handleDisconnect(socket));
+});
+
+server.listen(PORT, () => {
+  // eslint-disable-next-line no-console
+  console.log(`SAM RTS server listening on http://localhost:${PORT}`);
+});

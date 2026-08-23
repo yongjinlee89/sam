@@ -1,0 +1,14 @@
+{
+  "name": "sam-rts",
+  "version": "0.1.0",
+  "description": "Three Kingdoms commander-level real-time simulation. Real-time multiplayer via Socket.IO.",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "dev": "node --watch server/server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}

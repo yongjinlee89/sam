@@ -1,0 +1,1398 @@
+"use strict";
+
+const { generateMap, tileAt } = require("./map");
+const { findPath } = require("./pathfinding");
+const { resolveBattle, tileFootprint } = require("./combat");
+const { traceSupply } = require("./supply");
+const empireMod = require("./empire");
+const policyMod = require("./policy");
+
+const SEC_PER_DAY = 60;
+
+function makeArmy({ id, ownerId, x, y, strength, type, name }) {
+  return {
+    id, ownerId, x, y,
+    type: type || "infantry",
+    name: name || "부대",
+    strength: strength || 3000,
+    maxStrength: strength || 3000,
+    morale: 90, fatigue: 0, training: 65,
+    supplyDays: 18, maxSupplyDays: 28,
+    state: "defend", fortLevel: 0, fortBuildProgress: 0,
+    target: null, path: [], moveProgress: 0,
+    visionBase: 7, alive: true,
+    lastSupplyState: { connected: true, interdicted: false, length: 0 },
+    orderQueue: [],
+    policy: { kind: "manual" },
+  };
+}
+
+// Placement: real Three Kingdoms-era cities at approximate geographic positions.
+// Coordinates given on a normalized 200x130 grid then scaled to actual map dimensions.
+function defaultCityList(width, height, factions) {
+  const SX = width / 200, SY = height / 130;
+  const sx = (x) => Math.max(2, Math.min(width - 3, Math.round(x * SX)));
+  const sy = (y) => Math.max(2, Math.min(height - 3, Math.round(y * SY)));
+
+  // All cities start neutral; each faction is randomly assigned ONE capital below.
+  // [norm_x, norm_y, name]
+  const data = [
+    // === 중원 (위·핵심) ===
+    [85,  35, "낙양"],
+    [105, 42, "허창"],
+    [115, 22, "업"],
+
+    // === 강남 (오) ===
+    [175, 75, "건업"],
+    [148, 80, "시상"],
+    [142, 65, "합비"],
+
+    // === 북방 변경 ===
+    [160, 8,   "북평",  null, false],
+    [185, 12,  "양평",  null, false],
+    [125, 22,  "평원",  null, false],
+    [85,  20,  "진양",  null, false],
+    [70,  10,  "안문",  null, false],
+
+    // === 서북 (위·서량) ===
+    [25,  28,  "서량",  null, false],
+    [40,  32,  "천수",  null, false],
+    [55,  35,  "장안",  null, false],
+    [70,  40,  "동관",  null, false],
+
+    // === 촉 (서남, 사천 분지) ===
+    [50,  55,  "한중",  null, false],
+    [35,  62,  "검각",  null, false],
+    [20,  72,  "성도",  null, false],
+    [40,  82,  "강주",  null, false],
+    [55,  78,  "영안",  null, false],
+
+    // === 형주 (중남부) ===
+    [85,  52,  "완",    null, false],
+    [78,  60,  "신야",  null, false],
+    [90,  65,  "양양",  null, false],
+    [105, 75,  "강하",  null, false],
+    [98,  85,  "강릉",  null, false],
+
+    // === 동부 (서주·회남) ===
+    [128, 45,  "서주",  null, false],
+    [120, 50,  "소패",  null, false],
+    [130, 60,  "수춘",  null, false],
+
+    // === 남방 (장사·교주) ===
+    [85,  100, "무릉",  null, false],
+    [108, 110, "장사",  null, false],
+    [120, 122, "계양",  null, false],
+
+    // === 추가: 위·중원 (조조 세력 주변) ===
+    [98,  38, "진류",  null, false],   // 조조 거병지
+    [105, 36, "견성",  null, false],   // 동군 거점
+    [113, 32, "복양",  null, false],   // 동
+    [118, 44, "정도",  null, false],   // 산동 서
+    [102, 55, "여남",  null, false],   // 회수 북
+    [122, 50, "초",    null, false],   // 패국
+
+    // === 추가: 청주·산동 ===
+    [125, 32, "임치",  null, false],   // 청주 치소
+    [135, 28, "북해",  null, false],
+    [148, 30, "동래",  null, false],   // 산동 반도
+    [138, 36, "낭야",  null, false],
+
+    // === 추가: 회남·강회 ===
+    [150, 52, "광릉",  null, false],   // 양주 북
+    [138, 72, "여강",  null, false],
+
+    // === 추가: 기주·옹량 ===
+    [105, 25, "한단",  null, false],   // 기주
+    [38,  25, "안정",  null, false],   // 옹주
+    [15,  22, "무위",  null, false],   // 양주 서량
+    [70,  50, "함곡",  null, false],   // 함곡관
+
+    // === 추가: 익주(촉) ===
+    [42,  65, "가맹",  null, false],   // 검각 옆
+    [48,  70, "자동",  null, false],
+    [60,  75, "부릉",  null, false],
+    [15, 100, "운남",  null, false],   // 남중 변경
+    [25,  92, "남중",  null, false],
+
+    // === 추가: 형주 ===
+    [85,  78, "방릉",  null, false],
+    [75,  95, "영릉",  null, false],
+    [115, 85, "무창",  null, false],   // 강하 동
+
+    // === 추가: 오·강남 ===
+    [185, 95, "회계",  null, false],   // 강동 본거지
+    [180, 88, "오군",  null, false],
+    [165, 85, "단양",  null, false],
+    [140, 95, "예장",  null, false],   // 강서
+    [150, 125, "교지", null, false],   // 영남 변경
+
+    // === 추가: 빈 지역 채우기 (2026-05) — 북변·동해·서북·남령 ===
+    [42,  13, "삭방",  null, false],   // 朔方 북변
+    [95,  12, "상곡",  null, false],   // 上谷 유주 북부
+    [140, 14, "어양",  null, false],   // 漁陽 유주
+    [55,  22, "상당",  null, false],   // 上黨 병주 동남
+    [165, 22, "요동",  null, false],   // 遼東 동북
+    [10,  35, "돈황",  null, false],   // 敦煌 서북
+    [22,  45, "농서",  null, false],   // 隴西
+    [165, 52, "회음",  null, false],   // 淮陰
+    [195, 50, "동해",  null, false],   // 東海 동해안
+    [70,  82, "신릉",  null, false],   // 信陵
+    [125, 100, "임상", null, false],   // 臨湘 — 장사 권역
+    [165, 118, "광주", null, false],   // 廣州
+    [190, 118, "합포", null, false],   // 合浦
+    [25,  110, "건녕", null, false],   // 建寧 — 남중 변경
+  ];
+
+  // Strip any legacy owner/capital flags from row tuples — every city starts neutral.
+  const cities = data.map(([x, y, name]) => ({
+    x: sx(x),
+    y: sy(y),
+    ownerId: null,
+    name,
+    isCapital: false,
+  }));
+
+  // 2026-05 grand update: the map is now ×5 area, so the historical city set
+  // leaves big empty stretches. Sprinkle procedural minor settlements (향/촌)
+  // between them — small neutral towns that give expansion targets, supply
+  // stops, and road-graph density. Deterministic-ish placement: jittered grid,
+  // skip spots too close to an existing city.
+  const MINOR_NAMES = [
+    "평향", "녹문", "백수", "송양", "곡부", "임평", "오창", "낙평",
+    "신정", "고당", "역양", "무양", "섭현", "노양", "기춘", "환릉",
+    "양무", "내황", "안풍", "서평", "신채", "회릉", "용항", "당양",
+    "이릉", "자귀", "임저", "맥성", "한진", "화용", "공안", "유강",
+    "췌향", "백제", "낭중", "광한", "면죽", "낙현", "비현", "강양",
+  ];
+  let nameIdx = 0;
+  const GRID = 14; // normalized-units grid pitch between candidate spots
+  for (let gy = 10; gy < 125 && nameIdx < MINOR_NAMES.length; gy += GRID) {
+    for (let gx = 8; gx < 195 && nameIdx < MINOR_NAMES.length; gx += GRID) {
+      // Jitter inside the cell, deterministic per cell so reloads agree.
+      const jx = gx + ((gx * 7 + gy * 13) % 9) - 4;
+      const jy = gy + ((gx * 11 + gy * 5) % 9) - 4;
+      const px = sx(jx), py = sy(jy);
+      // Keep distance from real cities (in actual tiles, scaled).
+      const minSep = Math.min(width, height) * 0.055;
+      let tooClose = false;
+      for (const c of cities) {
+        if (Math.hypot(c.x - px, c.y - py) < minSep) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+      // ~55% of candidate spots get a village (deterministic hash).
+      if (((gx * 31 + gy * 17) % 100) < 45) continue;
+      cities.push({ x: px, y: py, ownerId: null, name: MINOR_NAMES[nameIdx++], isCapital: false, minor: true });
+    }
+  }
+  return cities;
+}
+
+// Pick n cities from the list that are pairwise at least minDist tiles apart.
+// Falls back to filling with the closest-allowed if the spacing constraint can't be met.
+function pickRandomCapitals(cityList, n, minDist) {
+  const shuffled = cityList.slice().sort(() => Math.random() - 0.5);
+  const picked = [];
+  for (const c of shuffled) {
+    if (picked.length >= n) break;
+    let ok = true;
+    for (const p of picked) {
+      if (Math.hypot(p.x - c.x, p.y - c.y) < minDist) { ok = false; break; }
+    }
+    if (ok) picked.push(c);
+  }
+  if (picked.length < n) {
+    for (const c of shuffled) {
+      if (picked.includes(c)) continue;
+      picked.push(c);
+      if (picked.length >= n) break;
+    }
+  }
+  return picked;
+}
+
+function createGame({ width, height, factions, botDifficulty }) {
+  const diff = ["easy", "normal", "hard", "brutal"].includes(botDifficulty) ? botDifficulty : "normal";
+  // Pre-compute city list (all neutral), then randomly assign one capital per faction.
+  const cityList = defaultCityList(width, height, factions);
+  // Pick min-distance proportional to map size so 5 factions still fit.
+  const mapDiag = Math.hypot(width, height);
+  const minSep = Math.max(40, Math.floor(mapDiag / Math.max(2, factions.length + 0.5)));
+  // Capitals only land on real historical cities — never procedural villages.
+  const capitals = pickRandomCapitals(cityList.filter((c) => !c.minor), factions.length, minSep);
+  factions.forEach((f, i) => {
+    const c = capitals[i];
+    if (!c) return;
+    c.ownerId = f.id;
+    c.isCapital = true;
+    f.home = { x: c.x, y: c.y };
+  });
+
+  factions._cityList = cityList;
+  const map = generateMap(width, height, 42 + (Date.now() & 0xff), factions);
+  delete factions._cityList;
+
+  const cities = cityList.map((c, i) =>
+    empireMod.makeCity({ id: "c" + i, ownerId: c.ownerId, x: c.x, y: c.y, name: c.name, isCapital: c.isCapital, minor: c.minor })
+  );
+
+  // Empire pools per faction.
+  const empires = {};
+  for (const f of factions) {
+    empires[f.id] = empireMod.makeEmpire(f.id, { bot: !!f.isBot, difficulty: diff });
+  }
+
+  // Supply nodes: every owned city.
+  const supplyNodes = cities.filter((c) => c.ownerId).map((c) => ({ x: c.x, y: c.y, ownerId: c.ownerId, fromCity: c.id }));
+
+  // Starting armies: each faction gets 1 small standing army at capital.
+  const armies = [];
+  let armyIdCounter = 1;
+  function newId() { return "a" + (armyIdCounter++); }
+
+  // Bot armies scale with difficulty so harder AIs feel pressure faster.
+  const BOT_TROOP_MULT = { easy: 0.85, normal: 1.0, hard: 1.6, brutal: 2.4 };
+  for (const f of factions) {
+    const cap = cities.find((c) => c.ownerId === f.id && c.isCapital);
+    if (!cap) continue;
+    const mult = f.isBot ? (BOT_TROOP_MULT[diff] || 1.0) : 1.0;
+    const baseStr = Math.round(3500 * mult);
+    armies.push(Object.assign(
+      makeArmy({ id: newId(), ownerId: f.id, x: cap.x, y: cap.y, strength: baseStr, type: "infantry", name: cap.name + " 수비대" }),
+      { state: "fortified", fortLevel: 1 }
+    ));
+  }
+
+  const game = {
+    map, factions, supplyNodes, armies, spies: [], events: [],
+    simTime: 0, speed: 10, day: 1, won: null,
+    eliminated: {}, // factionId → simTime when their last city fell
+    cities, empires,
+    botDifficulty: diff,
+  };
+
+  // O(1) city-by-coordinate lookup. City positions never change, only owners —
+  // callers must still check .ownerId themselves. Replaces dozens of
+  // "for (const c of game.cities) if (c.x === a.x && ...)" linear scans that
+  // multiplied badly on the ×5 map (armies × cities per tick).
+  game._cityByCoord = new Map();
+  for (const c of cities) game._cityByCoord.set(c.y * width + c.x, c);
+  game.cityAt = (x, y) => game._cityByCoord.get(y * width + x) || null;
+
+  // Precompute the Voronoi territory map during loading rather than lazily in
+  // the first snapshot — on 500k tiles the brute-force pass takes ~400ms and
+  // would otherwise stall the first game tick.
+  ensureVoronoi(game);
+
+  // 장수 시스템: shared pool, 4 starting generals per faction; initial capital
+  // guard armies get a commander immediately.
+  empireMod.initGenerals(game);
+  for (const a of armies) empireMod.assignGeneral(game, a, "guard");
+
+  game.tick = function (realMs) {
+    if (game.won) return;
+    const dt = (realMs / 1000) * game.speed;
+    if (dt <= 0) return;
+    game.simTime += dt;
+    const newDay = 1 + Math.floor(game.simTime / SEC_PER_DAY);
+    const daysCrossed = newDay - game.day;
+    game.day = newDay;
+
+    policyMod.processArmyPolicies(game);
+    stepArmies(game, dt);
+    stepSupply(game);
+    stepCombat(game, dt);
+    stepSpies(game, dt);
+    empireMod.advanceBuildQueues(game, dt);
+    // Continuous income/upkeep — credits gold/food/manpower proportionally per tick so
+    // the HUD ticks up smoothly instead of jumping only at day boundaries.
+    empireMod.stepEmpireEconomy(game, dt);
+
+    // Run daily logic once per day crossed (catches huge speed jumps).
+    for (let d = 0; d < daysCrossed; d++) {
+      stepDailyTick(game);
+      empireMod.dailyEmpireTick(game);
+      empireMod.updateSiegeStatus(game);
+      // Consolidation pass: small adjacent friendly armies of the same role
+      // merge into the largest neighbor. Cuts army count → fewer per-tick
+      // pathfinding/supply/policy passes → faster sim, also makes delegated
+      // shards into something that can actually take a city.
+      empireMod.autoMergeStep(game);
+      // Threatened capitals rally free militia (500 inf, max once per 5 days
+      // per capital). Defensive reward — gives a turtling/losing player a
+      // concrete reactive buff so they can survive a siege long enough for
+      // the besieger's supply to break.
+      empireMod.capitalMilitiaTick(game);
+    }
+
+    empireMod.processCaptures(game, dt);
+    checkWinCondition(game);
+    if (game.events.length > 200) game.events = game.events.slice(-150);
+  };
+
+  game.setSpeed = function (s) { game.speed = s; };
+
+  game._sentTilesTo = new Set();
+  game.viewFor = function (playerId) {
+    const sentTiles = game._sentTilesTo.has(playerId);
+    const view = buildView(game, playerId, !sentTiles);
+    if (!sentTiles) game._sentTilesTo.add(playerId);
+    return view;
+  };
+
+  return game;
+}
+
+// --- Armies ---
+
+function stepArmies(game, dt) {
+  const map = game.map;
+
+  // Coordinate occupancy index, kept live as armies move below. Replaces the
+  // per-tile-step "scan every army for a blocker" loop (O(moves × armies)).
+  const okey = (x, y) => y * 100000 + x;
+  const occ = new Map();
+  for (const b of game.armies) {
+    if (!b.alive) continue;
+    const k = okey(b.x, b.y);
+    let arr = occ.get(k);
+    if (!arr) { arr = []; occ.set(k, arr); }
+    arr.push(b);
+  }
+  const enemyOnTile = (x, y, ownerId) => {
+    const arr = occ.get(okey(x, y));
+    if (!arr) return null;
+    for (const b of arr) if (b.alive && b.ownerId !== ownerId) return b;
+    return null;
+  };
+  const occMove = (a, ox, oy) => {
+    const arr = occ.get(okey(ox, oy));
+    if (arr) { const idx = arr.indexOf(a); if (idx >= 0) arr.splice(idx, 1); }
+    const k = okey(a.x, a.y);
+    let arr2 = occ.get(k);
+    if (!arr2) { arr2 = []; occ.set(k, arr2); }
+    arr2.push(a);
+  };
+
+  // 이동 지능화 (2026-05): periodic march-time tactical check for delegated
+  // armies. Scans a small window around the army (not the whole army list):
+  //   - superior enemy ahead (>1.6× our strength) → reroute path AROUND them
+  //     using the pathfinder's avoid-zone support
+  //   - weak enemy nearby (<0.6×) while we're an expand/conquer army → snap
+  //     opportunistic attack instead of letting them slip past
+  const NAV_CHECK_INTERVAL = 5; // sim sec
+  function navCheck(a) {
+    if (game.simTime - (a._navT || -99) < NAV_CHECK_INTERVAL) return;
+    a._navT = game.simTime;
+    if (!a.path || a.path.length < 4) return;
+    if (a.state === "retreat") return;
+    const polKind = a.policy?.kind || "manual";
+    // Scan an 11×11 window for the strongest enemy presence.
+    let threat = null, prey = null;
+    for (let dy = -5; dy <= 5; dy++) {
+      for (let dx = -5; dx <= 5; dx++) {
+        const arr = occ.get(okey(a.x + dx, a.y + dy));
+        if (!arr) continue;
+        for (const b of arr) {
+          if (!b.alive || b.ownerId === a.ownerId) continue;
+          if (b.strength > a.strength * 1.6 && (!threat || b.strength > threat.strength)) threat = b;
+          if (b.strength < a.strength * 0.6 && (!prey || b.strength > prey.strength)) prey = b;
+        }
+      }
+    }
+    // Opportunistic strike: only for delegated offensive armies, and only if
+    // the prey is roughly on our way (within 4 tiles) — don't chase across the map.
+    if (prey && (polKind === "expand" || polKind === "conquer")
+        && Math.max(Math.abs(prey.x - a.x), Math.abs(prey.y - a.y)) <= 4
+        && !(a._lastCombatT && game.simTime - a._lastCombatT < 6)) {
+      const p = findPath(map, { x: a.x, y: a.y }, { x: prey.x, y: prey.y });
+      if (p && p.length > 0) {
+        a.path = p; a.target = { x: prey.x, y: prey.y };
+        a.state = "attack"; a.moveProgress = 0;
+        return;
+      }
+    }
+    // Threat evasion: keep the same destination but route around the blob.
+    // Manual armies are exempt — the player's click is law. Skip when the
+    // destination is continental-distance away: a full re-A* across 300+
+    // tiles per threatened army caused visible tick spikes; long-haul routes
+    // get re-planned by the policy layer anyway.
+    if (threat && polKind !== "manual" && a.state === "march") {
+      const dest = a.path[a.path.length - 1];
+      const destD = Math.max(Math.abs(dest.x - a.x), Math.abs(dest.y - a.y));
+      if (destD <= 120) {
+        const detour = findPath(map, { x: a.x, y: a.y }, dest, {
+          avoid: [{ x: threat.x, y: threat.y, r: 6, cost: 12 }],
+        });
+        if (detour && detour.length > 0) { a.path = detour; a.moveProgress = 0; }
+      }
+    }
+  }
+
+  for (const a of game.armies) {
+    if (!a.alive) continue;
+
+    if (a.state === "build") {
+      a.fortBuildProgress += dt / (SEC_PER_DAY * 1.5);
+      if (a.fortBuildProgress >= 1) {
+        a.fortBuildProgress = 0;
+        a.fortLevel = Math.min(3, a.fortLevel + 1);
+        a.state = "fortified";
+        if (!game.supplyNodes.find((n) => n.x === a.x && n.y === a.y && n.ownerId === a.ownerId)) {
+          game.supplyNodes.push({ x: a.x, y: a.y, ownerId: a.ownerId, fromArmy: a.id });
+        }
+        pushEvent(game, a.ownerId, `${a.name} 보루 ${a.fortLevel}단계 완성`);
+      }
+      continue;
+    }
+
+    if (a.state === "march" || a.state === "attack" || a.state === "retreat") {
+      if (!a.path || a.path.length === 0) {
+        if (a.state === "march") a.state = "defend";
+        continue;
+      }
+      navCheck(a);
+      let remaining = dt;
+      // Safety bound on tiles-per-tick. At high speed (e.g. 200×) a tick covers ~20 sim
+      // seconds, which can be many tiles for a fast cavalry on roads — keep this generous.
+      let safety = 64;
+      while (remaining > 0 && safety-- > 0 && a.path.length > 0) {
+        const next = a.path[0];
+        const t = tileAt(map, next.x, next.y);
+        if (!t) { a.path.shift(); continue; }
+
+        // Tile-blocking: enemy on next tile blocks advance, force engagement from current tile.
+        if (enemyOnTile(next.x, next.y, a.ownerId)) {
+          a.moveProgress = 0;
+          if (a.state === "march") a.state = "attack";
+          break;
+        }
+
+        const sizePenalty = 1 + Math.log10(Math.max(100, a.strength) / 1000) * 0.25;
+        // Cavalry mobility ↑: 0.65 → 0.50 (50% faster than infantry instead of 35%).
+        // Tournament data showed cavalry was border-line vs. its 3.4× gold cost;
+        // the mobility edge now meaningfully cuts march+pursuit time, making the
+        // gold premium worth paying for shock/conquer roles.
+        const cavBonus = a.type === "cavalry" ? 0.50 : 1.0;
+        const stateMod = a.state === "retreat" ? 0.8 : 1.0;
+        const fatigueDrag = 1 + (a.fatigue / 100) * 0.4;
+        const supplyDrag = a.supplyDays < 0 ? 1.5 : 1.0;
+        // 2026-05 grand update: base march 20 → 30 tiles/day. The map is ×5
+        // area (~2.24× linear), so without a speed bump every campaign would
+        // take 2.24× longer and starve armies en route. 1.5× speed nets out
+        // to ~1.5× supply cost per campaign — longer logistics matter, but
+        // crossing the map is still feasible.
+        // 지력 높은 장수는 행군 효율 ↑ (병참·행군 계획). int 60 기준 ±0.2%/점.
+        const genMarch = a._gen ? Math.max(0.85, 1 - (a._gen.int - 60) * 0.002) : 1.0;
+        // 겨울 행군은 느리다 (진창·눈).
+        const seasonMove = empireMod.seasonOf(game.day).moveMul;
+        const tilePerDay = 30 * seasonMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
+        const tileSec = SEC_PER_DAY / Math.max(0.001, tilePerDay);
+
+        const need = (1 - a.moveProgress) * tileSec;
+        if (remaining >= need) {
+          // Push old position to trail.
+          if (!a.trail) a.trail = [];
+          a.trail.unshift({ x: a.x, y: a.y });
+          const trailCap = Math.max(3, Math.ceil(tileFootprint(a.strength) * 5));
+          if (a.trail.length > trailCap) a.trail.length = trailCap;
+
+          a.moveProgress = 0;
+          const prevX = a.x, prevY = a.y;
+          a.x = next.x; a.y = next.y;
+          occMove(a, prevX, prevY);
+          a.path.shift();
+          remaining -= need;
+          // 2026-05 fifth pass: march fatigue 0.4+sp*0.2 → 0.22+sp*0.12 (~45% less).
+          a.fatigue = Math.min(100, a.fatigue + (0.22 + sizePenalty * 0.12) * need / SEC_PER_DAY * 24);
+        } else {
+          a.moveProgress += remaining / tileSec;
+          a.fatigue = Math.min(100, a.fatigue + (0.22 + sizePenalty * 0.12) * remaining / SEC_PER_DAY * 24);
+          remaining = 0;
+        }
+      }
+      if (a.path.length === 0) {
+        if (a.state === "attack" || a.state === "march" || a.state === "retreat") {
+          // If we just landed on a non-friendly city (active siege), keep "attack"
+          // so combat resolution and the AI scheduler treat us as committed rather
+          // than idle. Otherwise drop to defend.
+          const cityHere = game.cityAt(a.x, a.y);
+          a.state = (cityHere && cityHere.ownerId !== a.ownerId) ? "attack" : "defend";
+        }
+      }
+      continue;
+    }
+
+    // Resting/defending: recover fatigue. 2026-05 fifth pass: defend/fortified
+    // recovery 1.6 → 3.0 (almost double), idle elsewhere 0.4 → 0.8. Garrison
+    // refreshes in ~1.5 sim-days instead of 2.5.
+    const rest = a.state === "defend" || a.state === "fortified" ? 3.0 : 0.8;
+    a.fatigue = Math.max(0, a.fatigue - rest * dt / SEC_PER_DAY * 24);
+  }
+}
+
+// --- Combat ---
+
+function distance(a, b) {
+  return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+function engagementDistance(a, b) {
+  const ra = tileFootprint(a.strength), rb = tileFootprint(b.strength);
+  return Math.max(1, Math.ceil(ra + rb - 0.5));
+}
+
+// Spatial hash grid for army proximity queries. Rebuilt once per combat step;
+// cell size 16 tiles. Replaces the O(n²) all-pairs scan in stepCombat, which
+// at 600+ armies on the ×5 map burned ~180k distance checks per tick.
+const GRID_CELL = 16;
+function buildArmyGrid(armies, w) {
+  const grid = new Map();
+  for (let i = 0; i < armies.length; i++) {
+    const a = armies[i];
+    const key = Math.floor(a.x / GRID_CELL) + 4096 * Math.floor(a.y / GRID_CELL);
+    let cell = grid.get(key);
+    if (!cell) { cell = []; grid.set(key, cell); }
+    cell.push(i);
+  }
+  return grid;
+}
+
+function stepCombat(game, dt) {
+  const armies = game.armies.filter((a) => a.alive);
+  const grid = buildArmyGrid(armies, game.map.width);
+  // Max footprint determines the largest possible engagement reach this tick.
+  let maxFoot = 1;
+  for (const a of armies) {
+    const f = tileFootprint(a.strength);
+    if (f > maxFoot) maxFoot = f;
+  }
+
+  // Collect engaged pairs via grid neighborhood query, then count how many
+  // distinct enemies press each army (flanking input for resolveBattle).
+  const pairs = [];
+  const engagedBy = new Map(); // army index → count of enemies engaging it
+  for (let i = 0; i < armies.length; i++) {
+    const A = armies[i];
+    const reach = Math.ceil(tileFootprint(A.strength) + maxFoot);
+    const cx0 = Math.floor((A.x - reach) / GRID_CELL), cx1 = Math.floor((A.x + reach) / GRID_CELL);
+    const cy0 = Math.floor((A.y - reach) / GRID_CELL), cy1 = Math.floor((A.y + reach) / GRID_CELL);
+    for (let cy = cy0; cy <= cy1; cy++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const cell = grid.get(cx + 4096 * cy);
+        if (!cell) continue;
+        for (const j of cell) {
+          if (j <= i) continue; // each pair once
+          const B = armies[j];
+          if (A.ownerId === B.ownerId) continue;
+          const d = distance(A, B);
+          if (d > engagementDistance(A, B)) continue;
+          pairs.push([i, j]);
+          engagedBy.set(i, (engagedBy.get(i) || 0) + 1);
+          engagedBy.set(j, (engagedBy.get(j) || 0) + 1);
+        }
+      }
+    }
+  }
+
+  for (const [i, j] of pairs) {
+    {
+      const A = armies[i], B = armies[j];
+      if (!A.alive || !B.alive) continue;
+
+      let attacker = A, defender = B;
+      if (B.state === "attack" && A.state !== "attack") { attacker = B; defender = A; }
+      else if (A.state === "attack" && B.state !== "attack") { attacker = A; defender = B; }
+      else {
+        const ta = tileAt(game.map, A.x, A.y);
+        const tb = tileAt(game.map, B.x, B.y);
+        if ((tb?.defenseMod ?? 1) > (ta?.defenseMod ?? 1)) { attacker = A; defender = B; }
+        else { attacker = B; defender = A; }
+      }
+
+      // Defender on a friendly city tile gets that city's wall fort bonus + heavy
+      // home-soil bonuses (resolveBattle reads defenderCity directly for those).
+      const cityHere = game.cityAt(defender.x, defender.y);
+      const defCity = cityHere && cityHere.ownerId === defender.ownerId ? cityHere : null;
+      const cityFort = defCity ? empireMod.cityFortLevel(defCity) : 0;
+      const fortBackup = defender.fortLevel;
+      defender.fortLevel = Math.max(defender.fortLevel, cityFort);
+
+      // Combat-reality inputs:
+      //  - flankers: distinct enemy armies pressing the defender this tick.
+      //    2+ attackers from multiple armies = encirclement pressure.
+      //  - engagement age: per-army first-contact timestamp drives the charge
+      //    phase (fresh shock) vs grind phase (sustained melee).
+      const flankers = engagedBy.get(defender === A ? i : j) || 1;
+      for (const u of [attacker, defender]) {
+        if (!u._engageStartT || (game.simTime - (u._lastCombatT || 0)) > 10) {
+          u._engageStartT = game.simTime;
+        }
+      }
+      const result = resolveBattle(game.map, attacker, defender, dt, defCity, game, {
+        flankers,
+        attackerEngageAge: game.simTime - attacker._engageStartT,
+      });
+      defender.fortLevel = fortBackup;
+
+      // Apply float losses with per-unit accumulators (small per-tick losses build up correctly).
+      const aDealt = applyArmyDamage(attacker, result.attLoss);
+      const dDealt = applyArmyDamage(defender, result.defLoss);
+
+      // Grudge accumulation — both sides remember who hit them. Bots use this to
+      // mark "원수" 세력 and prioritize their cities for retaliation. Damage value
+      // is the casualty count, so a big bloody battle creates a strong grudge.
+      const empAtk = game.empires[attacker.ownerId];
+      const empDef = game.empires[defender.ownerId];
+      if (empDef && empDef.grudges) empDef.grudges[attacker.ownerId] = (empDef.grudges[attacker.ownerId] || 0) + dDealt;
+      if (empAtk && empAtk.grudges) empAtk.grudges[defender.ownerId] = (empAtk.grudges[defender.ownerId] || 0) + aDealt;
+      // 전공 통계 (황제탭 표시용).
+      if (empAtk && empAtk.stats) { empAtk.stats.kills += dDealt; empAtk.stats.losses += aDealt; }
+      if (empDef && empDef.stats) { empDef.stats.kills += aDealt; empDef.stats.losses += dDealt; }
+
+      // Mark engagement for both sides (used to lock policy re-eval during combat).
+      attacker._lastCombatT = game.simTime;
+      defender._lastCombatT = game.simTime;
+
+      // Throttled combat log (more visible at 12% chance per damage tick).
+      if ((aDealt > 0 || dDealt > 0) && Math.random() < 0.12) {
+        pushEvent(game, null, `전투: ${attacker.name}(-${aDealt}) vs ${defender.name}(-${dDealt})`);
+      }
+
+      for (const u of [attacker, defender]) {
+        // Don't rout while still actively engaged unless very low. Threshold 12.
+        if (u.morale < 12 && u.state !== "retreat") {
+          u.state = "retreat";
+          const ownCities = game.cities.filter((c) => c.ownerId === u.ownerId);
+          if (ownCities.length) {
+            const nearest = ownCities.reduce((best, c) => {
+              const d = Math.max(Math.abs(c.x - u.x), Math.abs(c.y - u.y));
+              return d < best.d ? { c, d } : best;
+            }, { c: ownCities[0], d: Infinity }).c;
+            const path = findPath(game.map, { x: u.x, y: u.y }, { x: nearest.x, y: nearest.y });
+            if (path) u.path = path;
+          }
+          pushEvent(game, u.ownerId, `${u.name} 사기 붕괴! 후퇴`);
+        }
+        if (u.strength <= 0) {
+          u.alive = false;
+          u.strength = 0;
+          empireMod.releaseGeneral(game, u, true); // 20% chance the general falls
+          game.supplyNodes = game.supplyNodes.filter((n) => n.fromArmy !== u.id);
+          pushEvent(game, u.ownerId, `${u.name} 전멸`);
+        }
+      }
+    }
+  }
+  game.armies = game.armies.filter((a) => a.alive);
+}
+
+// Damage accumulator: float losses build up across ticks, only integer hits unit.strength.
+function applyArmyDamage(unit, raw) {
+  if (raw <= 0) return 0;
+  unit._dmgAccum = (unit._dmgAccum || 0) + raw;
+  const integer = Math.floor(unit._dmgAccum);
+  if (integer <= 0) return 0;
+  unit._dmgAccum -= integer;
+  unit.strength = Math.max(0, unit.strength - integer);
+  return integer;
+}
+
+// --- Daily ---
+
+// Staggered supply refresh (2026-06 stutter fix). Previously every army ran
+// its supply BFS in the same day-boundary tick — at 10× speed that meant a
+// multi-hundred-ms freeze every 6 real seconds. Each army still refreshes
+// once per sim-day, but at its own offset so the cost spreads evenly.
+function stepSupply(game) {
+  for (const a of game.armies) {
+    if (!a.alive) continue;
+    if (a._nextSupplyT == null) {
+      let hsh = 0;
+      for (let i = 0; i < a.id.length; i++) hsh = (hsh * 31 + a.id.charCodeAt(i)) | 0;
+      a._nextSupplyT = game.simTime + (Math.abs(hsh) % SEC_PER_DAY);
+      continue;
+    }
+    if (game.simTime < a._nextSupplyT) continue;
+    a._nextSupplyT = game.simTime + SEC_PER_DAY;
+
+    const supply = traceSupply(game, a);
+    a.lastSupplyState = { connected: supply.connected, interdicted: supply.interdicted, length: supply.length };
+    // Cache the path so buildView doesn't re-BFS per snapshot — it reuses this.
+    a.lastSupplyPath = supply.connected ? supply.path : [];
+
+    if (supply.connected) {
+      const refill = Math.max(0.3, 1.4 - supply.length * 0.03);
+      a.supplyDays = Math.min(a.maxSupplyDays, a.supplyDays + refill);
+      // 통솔 높은 장수가 이끄는 부대는 사기 회복이 빠르다 (+0.03/점, 60 기준).
+      const genLead = a._gen ? Math.max(0, (a._gen.lead - 60) * 0.03) : 0;
+      if (a.supplyDays > 5) a.morale = Math.min(100, a.morale + 2.5 + genLead);
+    } else {
+      a.supplyDays -= 1;
+      if (supply.interdicted && a.supplyDays <= 5) {
+        pushEvent(game, a.ownerId, `${a.name} 보급선 차단! 군량 ${Math.max(0, Math.floor(a.supplyDays))}일치`);
+      }
+    }
+  }
+}
+
+function stepDailyTick(game) {
+  for (const a of game.armies) {
+    if (!a.alive) continue;
+    const onHomeNode = game.supplyNodes.find((n) => n.ownerId === a.ownerId && n.x === a.x && n.y === a.y);
+    if (!onHomeNode) {
+      // Marching/fighting armies eat through their pack rations faster than parked ones.
+      // Winter campaigns burn supplies 30% faster (heating, spoilage, foraging fails).
+      const moving = a.state === "march" || a.state === "attack" || a.state === "retreat";
+      const seasonSupply = empireMod.seasonOf(game.day).supplyMul;
+      a.supplyDays -= (moving ? 1.6 : 1.0) * seasonSupply;
+      // Siege drain: an army sitting on or adjacent to an enemy city eats extra
+      // because foraging is denied (the city's hinterland is hostile to them).
+      // Historically how sieges break — the besieger runs out of food before
+      // the defender does. This makes "ride out the siege" a real defender play.
+      const adjacentEnemyCity = game.cities.find((c) => {
+        if (!c.ownerId || c.ownerId === a.ownerId) return false;
+        return Math.max(Math.abs(c.x - a.x), Math.abs(c.y - a.y)) <= 1;
+      });
+      if (adjacentEnemyCity) a.supplyDays -= 1.2;
+    }
+
+    if (a.supplyDays < 0) {
+      a.morale = Math.max(0, a.morale - 3);  // was -6
+      a.strength = Math.max(0, a.strength - Math.round(a.strength * 0.01));
+      if (a.strength <= 0) {
+        a.alive = false;
+        empireMod.releaseGeneral(game, a, false); // starved out, general escapes
+        pushEvent(game, a.ownerId, `${a.name} 굶어 와해`);
+      }
+    } else if (a.supplyDays >= 3 && a.morale < 95 && (a.state === "defend" || a.state === "fortified")) {
+      a.morale = Math.min(100, a.morale + 3.5);  // garrison recovery 1.5 → 3.5/day
+    }
+  }
+  game.armies = game.armies.filter((a) => a.alive);
+}
+
+function stepSpies(game, dt) {
+  for (const s of game.spies) s.ttl -= dt;
+  game.spies = game.spies.filter((s) => s.ttl > 0);
+}
+
+// --- Win condition ---
+
+function checkWinCondition(game) {
+  // Step 1: any faction holding zero cities is marked eliminated (한 번만).
+  for (const f of game.factions) {
+    if (game.eliminated[f.id]) continue;
+    const hasAnyCity = game.cities.some((c) => c.ownerId === f.id);
+    if (!hasAnyCity) {
+      game.eliminated[f.id] = game.simTime;
+      pushEvent(game, null, `${f.name} 멸망`);
+      // Clear any other empire's conquerTargetId pointing at this now-dead
+      // faction. Otherwise their conquer-policy armies idle forever waiting
+      // for a target faction that no longer has cities.
+      for (const oid of Object.keys(game.empires)) {
+        if (game.empires[oid].conquerTargetId === f.id) {
+          game.empires[oid].conquerTargetId = null;
+        }
+      }
+    }
+  }
+  // Step 2: if only one (or zero) faction has cities, the survivor wins.
+  if (!game.won) {
+    const survivors = game.factions.filter((f) => !game.eliminated[f.id]);
+    if (survivors.length === 1) {
+      game.won = survivors[0].id;
+      pushEvent(game, null, `${survivors[0].name} 천하통일`);
+    } else if (survivors.length === 0) {
+      game.won = "draw";
+    }
+  }
+}
+
+function pushEvent(game, ownerId, text) {
+  game.events.push({ t: game.simTime, day: game.day, ownerId, text });
+}
+
+// --- Orders ---
+
+function applyOrder(game, playerId, order) {
+  if (!order || typeof order !== "object") return;
+  switch (order.type) {
+    case "move": return orderMove(game, playerId, order);
+    case "attack": return orderAttack(game, playerId, order);
+    case "defend": return orderDefend(game, playerId, order);
+    case "build": return orderBuild(game, playerId, order);
+    case "retreat": return orderRetreat(game, playerId, order);
+    case "split": return orderSplit(game, playerId, order);
+    case "merge": return orderMerge(game, playerId, order);
+    case "spy": return orderSpy(game, playerId, order);
+    case "stance": return orderStance(game, playerId, order);
+    // Empire orders
+    case "city:enqueue": return orderCityEnqueue(game, playerId, order);
+    case "city:cancel": return orderCityCancel(game, playerId, order);
+    case "city:rally": return orderCityRally(game, playerId, order);
+    case "city:form": return orderCityForm(game, playerId, order);
+    case "empire:policy": return orderEmpirePolicy(game, playerId, order);
+    case "empire:posture": return orderEmpirePosture(game, playerId, order);
+    case "empire:delegate": return orderEmpireDelegate(game, playerId, order);
+    case "empire:deploy": return orderEmpireDeploy(game, playerId, order);
+    case "empire:moveCapital": return orderEmpireMoveCapital(game, playerId, order);
+    case "army:policy": return orderArmyPolicy(game, playerId, order);
+  }
+}
+
+function ownArmy(game, playerId, armyId) {
+  const a = game.armies.find((aa) => aa.id === armyId && aa.alive);
+  if (!a) return null;
+  if (a.ownerId !== playerId) return null;
+  return a;
+}
+function ownCity(game, playerId, cityId) {
+  const c = game.cities.find((cc) => cc.id === cityId);
+  if (!c || c.ownerId !== playerId) return null;
+  return c;
+}
+
+function orderMove(game, playerId, { armyId, x, y }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  const goal = { x: Math.round(x), y: Math.round(y) };
+  const path = findPath(game.map, { x: a.x, y: a.y }, goal);
+  if (!path) return;
+  a.path = path; a.moveProgress = 0; a.target = goal; a.state = "march";
+  policyMod.bumpToManual(a);
+}
+function orderAttack(game, playerId, { armyId, targetArmyId, x, y }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  let goal = null;
+  if (targetArmyId) {
+    const t = game.armies.find((aa) => aa.id === targetArmyId && aa.alive);
+    if (t) goal = { x: t.x, y: t.y };
+  } else if (Number.isFinite(x) && Number.isFinite(y)) {
+    goal = { x: Math.round(x), y: Math.round(y) };
+  }
+  if (!goal) return;
+  const path = findPath(game.map, { x: a.x, y: a.y }, goal);
+  if (!path) return;
+  a.path = path; a.moveProgress = 0; a.target = goal; a.state = "attack";
+  policyMod.bumpToManual(a);
+}
+function orderDefend(game, playerId, { armyId }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  a.state = a.fortLevel > 0 ? "fortified" : "defend";
+  a.path = [];
+  policyMod.bumpToManual(a);
+}
+function orderBuild(game, playerId, { armyId }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  if (a.fortLevel >= 3) return;
+  a.state = "build"; a.path = [];
+  policyMod.bumpToManual(a);
+}
+function orderRetreat(game, playerId, { armyId }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  const ownCities = game.cities.filter((c) => c.ownerId === playerId);
+  if (!ownCities.length) return;
+  const nearest = ownCities.reduce((best, c) => {
+    const d = Math.max(Math.abs(c.x - a.x), Math.abs(c.y - a.y));
+    return d < best.d ? { c, d } : best;
+  }, { c: ownCities[0], d: Infinity }).c;
+  const path = findPath(game.map, { x: a.x, y: a.y }, { x: nearest.x, y: nearest.y });
+  if (!path) return;
+  a.path = path; a.state = "retreat";
+  policyMod.bumpToManual(a);
+}
+function orderSplit(game, playerId, { armyId, fraction }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  fraction = Math.max(0.1, Math.min(0.9, +fraction || 0.5));
+  if (a.strength < 200) return;
+  const splitStr = Math.floor(a.strength * fraction);
+  if (splitStr < 100) return;
+  a.strength -= splitStr; a.maxStrength -= splitStr;
+  const id = "a" + Math.random().toString(36).slice(2, 7);
+  const b = makeArmy({ id, ownerId: a.ownerId, x: a.x, y: a.y, strength: splitStr, type: a.type, name: a.name + "·분견" });
+  b.morale = a.morale; b.training = a.training; b.supplyDays = a.supplyDays; b.fatigue = a.fatigue;
+  game.armies.push(b);
+}
+function orderMerge(game, playerId, { armyId, intoId }) {
+  const a = ownArmy(game, playerId, armyId);
+  const b = ownArmy(game, playerId, intoId);
+  if (!a || !b || a === b) return;
+  if (Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) > 1) return;
+  const tot = a.strength + b.strength;
+  if (tot <= 0) return;
+  b.morale = (a.morale * a.strength + b.morale * b.strength) / tot;
+  b.fatigue = (a.fatigue * a.strength + b.fatigue * b.strength) / tot;
+  b.training = (a.training * a.strength + b.training * b.strength) / tot;
+  b.supplyDays = Math.min(a.supplyDays, b.supplyDays);
+  b.strength += a.strength; b.maxStrength += a.maxStrength;
+  a.alive = false;
+}
+function orderSpy(game, playerId, { x, y }) {
+  // Cost some gold from empire.
+  const emp = game.empires[playerId];
+  if (!emp || emp.gold < 50) return;
+  emp.gold -= 50;
+  const id = "s" + Math.random().toString(36).slice(2, 7);
+  game.spies.push({ id, ownerId: playerId, x: Math.round(x), y: Math.round(y), ttl: 60, radius: 5 });
+  pushEvent(game, playerId, `세작 파견: (${Math.round(x)}, ${Math.round(y)})`);
+}
+function orderStance(game, playerId, { armyId, stance }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  if (["defend", "skirmish", "fortified"].includes(stance)) {
+    a.state = stance === "fortified" && a.fortLevel === 0 ? "defend" : stance;
+    a.path = [];
+    // Player-issued stance is a direct command — drop any active delegation so the
+    // policy ticker doesn't immediately re-march the army somewhere else.
+    policyMod.bumpToManual(a);
+  }
+}
+
+// City orders.
+function orderCityEnqueue(game, playerId, { cityId, kind, key }) {
+  const c = ownCity(game, playerId, cityId); if (!c) return;
+  const emp = game.empires[playerId]; if (!emp) return;
+  const r = empireMod.enqueueBuild(c, emp, kind, key);
+  if (!r.ok) pushEvent(game, playerId, `${c.name}: ${r.error}`);
+}
+function orderCityCancel(game, playerId, { cityId, index }) {
+  const c = ownCity(game, playerId, cityId); if (!c) return;
+  const emp = game.empires[playerId]; if (!emp) return;
+  empireMod.cancelBuildIndex(c, emp, index | 0);
+}
+function orderCityForm(game, playerId, { cityId, unitType, size, role }) {
+  const c = ownCity(game, playerId, cityId); if (!c) return;
+  const emp = game.empires[playerId]; if (!emp) return;
+  const r = empireMod.enqueueFormation(c, emp, unitType, size | 0, role);
+  if (!r.ok) pushEvent(game, playerId, `${c.name}: ${r.error}`);
+}
+function orderCityRally(game, playerId, { cityId, x, y }) {
+  const c = ownCity(game, playerId, cityId); if (!c) return;
+  if (Number.isFinite(x) && Number.isFinite(y)) c.rallyPoint = { x: Math.round(x), y: Math.round(y) };
+  else c.rallyPoint = null;
+}
+function orderEmpirePolicy(game, playerId, { taxRate, conscription }) {
+  const emp = game.empires[playerId]; if (!emp) return;
+  if (taxRate && ["low", "medium", "high"].includes(taxRate)) emp.taxRate = taxRate;
+  if (conscription && ["low", "medium", "high"].includes(conscription)) emp.conscription = conscription;
+}
+function orderEmpirePosture(game, playerId, { posture }) {
+  const emp = game.empires[playerId]; if (!emp) return;
+  if (["defensive", "expand", "aggressive"].includes(posture)) emp.posture = posture;
+}
+function orderEmpireDelegate(game, playerId, opts = {}) {
+  const emp = game.empires[playerId]; if (!emp) return;
+  const { autoDelegate, applyToAll, autoForm, autoFormCap,
+          autoInternal, internalMode, roleRatios, conquerTargetId } = opts;
+  if (typeof autoDelegate === "boolean") emp.autoDelegate = autoDelegate;
+  if (typeof autoForm === "boolean") emp.autoForm = autoForm;
+  if (typeof autoInternal === "boolean") emp.autoInternal = autoInternal;
+  if (internalMode === "stable" || internalMode === "warprep") emp.internalMode = internalMode;
+  if (Number.isFinite(autoFormCap)) emp.autoFormCap = Math.max(2, Math.min(64, autoFormCap | 0));
+  if (conquerTargetId === null || conquerTargetId === "") {
+    emp.conquerTargetId = null;
+  } else if (typeof conquerTargetId === "string") {
+    const f = game.factions.find((ff) => ff.id === conquerTargetId);
+    if (f && f.id !== playerId) emp.conquerTargetId = conquerTargetId;
+  }
+  // Role ratios: validate + normalize so the three components sum to 1.
+  if (roleRatios && typeof roleRatios === "object") {
+    const g = Math.max(0, +roleRatios.guard   || 0);
+    const e = Math.max(0, +roleRatios.expand  || 0);
+    const c = Math.max(0, +roleRatios.conquer || 0);
+    const sum = g + e + c;
+    if (sum > 0) emp.roleRatios = { guard: g / sum, expand: e / sum, conquer: c / sum };
+  }
+  // Re-assign all current delegated armies to match new ratios. Strongest first → fill guard
+  // up to its share, then expand, then conquer. Keeps manual armies untouched.
+  if (applyToAll) {
+    const own = game.armies.filter((aa) => aa.alive && aa.ownerId === playerId && aa.policy?.kind !== "manual");
+    own.sort((a, b) => b.strength - a.strength);
+    const totalStr = own.reduce((s, a) => s + a.strength, 0) || 1;
+    const ratios = emp.roleRatios || { guard: 0.4, expand: 0.4, conquer: 0.2 };
+    const targets = {
+      guard:   totalStr * (ratios.guard   || 0),
+      expand:  totalStr * (ratios.expand  || 0),
+      conquer: totalStr * (ratios.conquer || 0),
+    };
+    const filled = { guard: 0, expand: 0, conquer: 0 };
+    const cities = game.cities.filter((c) => c.ownerId === playerId);
+    for (const a of own) {
+      // Pick role with biggest remaining shortfall.
+      let pickRole = "expand", pickShort = -Infinity;
+      for (const r of ["guard", "expand", "conquer"]) {
+        const sh = targets[r] - filled[r];
+        if (sh > pickShort) { pickShort = sh; pickRole = r; }
+      }
+      filled[pickRole] += a.strength;
+      if (pickRole === "guard" && cities.length) {
+        const c = cities.reduce((best, cc) => {
+          const dB = Math.max(Math.abs(best.x - a.x), Math.abs(best.y - a.y));
+          const dC = Math.max(Math.abs(cc.x - a.x), Math.abs(cc.y - a.y));
+          return dC < dB ? cc : best;
+        }, cities[0]);
+        policyMod.setArmyPolicy(a, { kind: "guard", cityId: c.id });
+      } else if (pickRole === "conquer") {
+        policyMod.setArmyPolicy(a, { kind: "conquer" });
+      } else {
+        policyMod.setArmyPolicy(a, { kind: "expand" });
+      }
+    }
+  }
+}
+function orderEmpireDeploy(game, playerId, { amount, unitType }) {
+  const r = empireMod.deployManpower(game, playerId, amount | 0, unitType);
+  if (!r.ok && r.error) pushEvent(game, playerId, "동원 실패: " + r.error);
+  else if (r.ok) pushEvent(game, playerId, `동원: ${r.queued}개 부대 (${r.deployed.toLocaleString()}명) 편성 시작`);
+}
+function orderEmpireMoveCapital(game, playerId, { cityId }) {
+  const r = empireMod.moveCapital(game, playerId, cityId);
+  if (!r.ok && r.error) pushEvent(game, playerId, "수도 이전 실패: " + r.error);
+}
+
+function orderArmyPolicy(game, playerId, { armyId, kind, cityId }) {
+  const a = ownArmy(game, playerId, armyId); if (!a) return;
+  if (!["manual", "guard", "expand", "siege", "hunt", "auto", "conquer"].includes(kind)) return;
+  if ((kind === "guard" || kind === "siege") && !cityId) return;
+  if (kind === "guard") {
+    const c = game.cities.find((cc) => cc.id === cityId && cc.ownerId === playerId);
+    if (!c) return;
+  }
+  if (kind === "siege") {
+    const c = game.cities.find((cc) => cc.id === cityId);
+    if (!c) return;
+  }
+  policyMod.setArmyPolicy(a, { kind, cityId });
+}
+
+// --- View ---
+
+// RLE-encode a Uint8Array of small values (0/1/2 fog states). Fog is highly
+// contiguous, so runs compress 500KB → typically 5-30KB. Format: header byte
+// 1, then repeating records of [value u8, runLength u16le]. If RLE would be
+// larger than raw (pathological checkerboard), fall back to header 0 + raw.
+function rleEncode(buf) {
+  const out = [];
+  let i = 0;
+  const n = buf.length;
+  while (i < n) {
+    const v = buf[i];
+    let run = 1;
+    while (i + run < n && buf[i + run] === v && run < 0xffff) run++;
+    out.push(v, run & 0xff, (run >> 8) & 0xff);
+    i += run;
+  }
+  if (out.length + 1 >= n) {
+    const raw = Buffer.allocUnsafe(n + 1);
+    raw[0] = 0;
+    Buffer.from(buf.buffer, buf.byteOffset, n).copy(raw, 1);
+    return raw;
+  }
+  const enc = Buffer.allocUnsafe(out.length + 1);
+  enc[0] = 1;
+  for (let k = 0; k < out.length; k++) enc[k + 1] = out[k];
+  return enc;
+}
+
+// Palette-encode the static tile array (sent once per client). 500k tile-id
+// strings as JSON is ~4MB; as palette + u8 indices it's ~500KB binary.
+function encodeTiles(game) {
+  if (game._tilesEncoded) return game._tilesEncoded;
+  const tiles = game.map.tiles;
+  const palette = [];
+  const palIdx = new Map();
+  const idx = Buffer.allocUnsafe(tiles.length);
+  for (let i = 0; i < tiles.length; i++) {
+    const id = tiles[i];
+    let p = palIdx.get(id);
+    if (p === undefined) { p = palette.length; palette.push(id); palIdx.set(id, p); }
+    idx[i] = p;
+  }
+  game._tilesEncoded = { palette, idx };
+  return game._tilesEncoded;
+}
+
+function buildView(game, playerId, includeTiles) {
+  const map = game.map;
+  const w = map.width, h = map.height;
+  // Reuse a per-player vis buffer — allocating 500KB per snapshot per player
+  // churned the GC hard on the ×5 map.
+  if (!game._visBuffers) game._visBuffers = new Map();
+  let vis = game._visBuffers.get(playerId);
+  if (!vis || vis.length !== w * h) {
+    vis = new Uint8Array(w * h);
+    game._visBuffers.set(playerId, vis);
+  } else {
+    vis.fill(0);
+  }
+
+  // Voronoi territory vision (2026-05): divide the entire map into one cell per city
+  // (nearest-city by Euclidean distance). Tiles whose nearest city is ours become visible.
+  // A player owning an edge city automatically sees all the way to the map border, since
+  // their cell extends to wherever the next-nearest city is. The cell map only depends
+  // on city positions (which never change), so we compute it once per game and reuse.
+  ensureVoronoi(game);
+  const cellMap = game._voronoiCellMap;
+  const cities = game.cities;
+  const N = w * h;
+  for (let i = 0; i < N; i++) {
+    const idx = cellMap[i];
+    if (idx < 0) continue;
+    if (cities[idx].ownerId === playerId) vis[i] = 2;
+  }
+
+  // Local army/city/spy vision still applies on top — gives detail in foreign territory
+  // (army marching through enemy land) and slight halo around our cities.
+  for (const a of game.armies) {
+    if (!a.alive || a.ownerId !== playerId) continue;
+    const t = tileAt(map, a.x, a.y);
+    const r = Math.max(2, Math.round((a.visionBase || 6) * (t?.visionMod || 1)));
+    fillCircle(vis, w, h, a.x, a.y, r, 2);
+  }
+  const ownCities = [];
+  for (const c of game.cities) {
+    if (c.ownerId !== playerId) continue;
+    fillCircle(vis, w, h, c.x, c.y, empireMod.cityVisionRadius(c), 2);
+    ownCities.push(c);
+  }
+  for (const s of game.spies) {
+    if (s.ownerId !== playerId) continue;
+    fillCircle(vis, w, h, s.x, s.y, s.radius, 2);
+  }
+
+  // Own-army coordinate set: lets serializeArmy answer "is one of our armies
+  // adjacent to this enemy?" with 9 set lookups instead of scanning the whole
+  // army list per enemy (was O(n²) per snapshot).
+  const ownCoords = new Set();
+  for (const a of game.armies) {
+    if (a.alive && a.ownerId === playerId) ownCoords.add(a.y * 100000 + a.x);
+  }
+  const armiesView = [];
+  for (const a of game.armies) {
+    if (!a.alive) continue;
+    if (a.ownerId === playerId) armiesView.push(serializeArmy(a, true, game, playerId, ownCoords));
+    else if (vis[a.y * w + a.x] === 2) armiesView.push(serializeArmy(a, false, game, playerId, ownCoords));
+  }
+
+  // City view: own + visible (in fog).
+  const citiesView = [];
+  for (const c of game.cities) {
+    const seen = vis[c.y * w + c.x] === 2;
+    const mine = c.ownerId === playerId;
+    if (!seen && !mine) {
+      // Show name + position only if previously known? For simplicity show everything's location but hide strength.
+      citiesView.push({
+        id: c.id, name: c.name, x: c.x, y: c.y,
+        ownerId: c.ownerId, isCapital: c.isCapital, minor: !!c.minor,
+        wallLevel: c.buildings.walls,
+        seen: false, mine: false,
+      });
+      continue;
+    }
+    const wallReq = c.isCapital ? (1.5 + (c.buildings?.walls || 0) * 2) : (1 + (c.buildings?.walls || 0) * 1.5);
+    citiesView.push({
+      id: c.id, name: c.name, x: c.x, y: c.y,
+      ownerId: c.ownerId, isCapital: c.isCapital, minor: !!c.minor,
+      population: c.population, maxPopulation: c.maxPopulation + c.buildings.granary * 4,
+      buildings: { ...c.buildings },
+      buildQueue: mine ? c.buildQueue.map((q) => ({
+        kind: q.kind, key: q.key, label: q.label,
+        progress: q.progressDays, total: q.days,
+        type: q.type, size: q.size, role: q.role,
+      })) : null,
+      rallyPoint: mine ? c.rallyPoint : null,
+      siegeDays: c.siegeDays,
+      captureProgressDays: c.captureProgress / 60,
+      captureRequiredDays: wallReq,
+      happiness: mine ? c.happiness : null,
+      storedFood: mine ? c.storedFood : null,
+      seen: true, mine,
+    });
+  }
+
+  // Daily income preview (gold/food/manpower per game day, after upkeep).
+  // Used by the HUD so the player can see their net rate at a glance.
+  let dGold = 0, dFood = 0, dMp = 0;
+  if (game.empires[playerId]) {
+    const empRef = game.empires[playerId];
+    for (const c of game.cities) {
+      if (c.ownerId !== playerId) continue;
+      const p = empireMod.cityProduction(c);
+      dFood += p.food;
+      dGold += p.gold * (empireMod.TAX_MUL[empRef.taxRate] || 1.0);
+      dMp += p.manpower * 0.055 * (empireMod.CONSCRIPT_MUL[empRef.conscription] || 1.0);
+    }
+    for (const a of game.armies) {
+      if (!a.alive || a.ownerId !== playerId) continue;
+      const moving = (a.state === "march" || a.state === "attack" || a.state === "retreat");
+      // Match stepEmpireEconomy: idle on a friendly city tile = effectively free.
+      let onFriendlyCity = false;
+      if (!moving) {
+        const cc = game.cityAt(a.x, a.y);
+        onFriendlyCity = !!(cc && cc.ownerId === playerId);
+      }
+      dFood -= a.strength * (moving ? 0.013 : (onFriendlyCity ? 0 : 0.0038));
+      dGold -= a.strength * (moving ? 0.0050 : (onFriendlyCity ? 0.0010 : 0.0022));
+    }
+  }
+
+  // Empire view (only own).
+  const empView = game.empires[playerId] ? {
+    gold: Math.round(game.empires[playerId].gold),
+    food: Math.round(game.empires[playerId].food),
+    manpower: Math.round(game.empires[playerId].manpower),
+    goldPerDay: Math.round(dGold),
+    foodPerDay: Math.round(dFood),
+    manpowerPerDay: Math.round(dMp),
+    taxRate: game.empires[playerId].taxRate,
+    conscription: game.empires[playerId].conscription,
+    posture: game.empires[playerId].posture,
+    autoDelegate: !!game.empires[playerId].autoDelegate,
+    autoForm: !!game.empires[playerId].autoForm,
+    autoFormCap: game.empires[playerId].autoFormCap || 16,
+    autoInternal: !!game.empires[playerId].autoInternal,
+    internalMode: game.empires[playerId].internalMode || "stable",
+    roleRatios: game.empires[playerId].roleRatios || { guard: 0.4, expand: 0.4, conquer: 0.2 },
+    conquerTargetId: game.empires[playerId].conquerTargetId || null,
+    stats: game.empires[playerId].stats || { kills: 0, losses: 0, citiesTaken: 0 },
+    overheadMul: +((game.empires[playerId]._overheadMul || 1).toFixed(2)),
+    underdog: (game.empires[playerId]._underdogMul || 1) > 1,
+    // 내 장수 명단: 지휘 중인 부대 id 포함 (출전 중/대기/회복 구분용).
+    generals: (game.generals || [])
+      .filter((g) => g.ownerId === playerId && g.alive)
+      .map((g) => ({
+        name: g.name, war: g.war, lead: g.lead, int: g.int,
+        armyId: g.armyId,
+        resting: game.simTime < g.readyAt,
+      })),
+  } : null;
+
+  // Reuse cached supply state/path from stepDailyTick — re-BFS-ing 100k tiles every
+  // snapshot per army was the single biggest tick cost. Daily tick refreshes the cache.
+  const supplyLines = [];
+  for (const a of game.armies) {
+    if (!a.alive || a.ownerId !== playerId) continue;
+    const cached = a.lastSupplyState || { connected: true, interdicted: false, length: 0 };
+    supplyLines.push({
+      armyId: a.id,
+      connected: cached.connected,
+      interdicted: cached.interdicted,
+      length: cached.length,
+      path: cached.connected ? (a.lastSupplyPath || []) : [],
+    });
+  }
+
+  const tilesEnc = includeTiles ? encodeTiles(game) : null;
+  return {
+    you: playerId,
+    // tiles go over the wire palette-encoded (one-time): client decodes back
+    // into the string array the renderer expects.
+    map: includeTiles
+      ? { width: w, height: h, palette: tilesEnc.palette, tilesIdx: tilesEnc.idx }
+      : { width: w, height: h },
+    factions: game.factions.map((f) => ({ ...f, eliminated: !!game.eliminated[f.id] })),
+    // vis is RLE-compressed (fog is contiguous): 500KB → ~5-30KB per snapshot.
+    vis: rleEncode(vis),
+    armies: armiesView,
+    cities: citiesView,
+    empire: empView,
+    supplyNodes: game.supplyNodes.map((n) => ({ ...n })),
+    supplyLines,
+    spies: game.spies.filter((s) => s.ownerId === playerId).map((s) => ({ id: s.id, x: s.x, y: s.y, ttl: s.ttl })),
+    day: game.day, simTime: game.simTime, speed: game.speed, won: game.won,
+    season: empireMod.seasonOf(game.day),
+    youEliminated: !!game.eliminated[playerId],
+    events: game.events.slice(-30),
+  };
+}
+
+function serializeArmy(a, mine, game, playerId, ownCoords) {
+  // Battle flag for client-side combat effects (clash sparks, dot jitter).
+  const inCombat = !!(a._lastCombatT && game && (game.simTime - a._lastCombatT) < 4);
+  if (mine) {
+    return {
+      id: a.id, ownerId: a.ownerId, x: a.x, y: a.y, type: a.type, name: a.name,
+      strength: Math.round(a.strength), maxStrength: Math.round(a.maxStrength),
+      morale: Math.round(a.morale), fatigue: Math.round(a.fatigue),
+      training: Math.round(a.training), supplyDays: +a.supplyDays.toFixed(1),
+      state: a.state, fortLevel: a.fortLevel, fortBuildProgress: +a.fortBuildProgress.toFixed(2),
+      path: a.path.slice(0, 30), target: a.target,
+      footprint: tileFootprint(a.strength),
+      lastSupplyState: a.lastSupplyState,
+      policy: a.policy || { kind: "manual" },
+      trail: a.trail ? a.trail.slice(0, 14) : [],
+      moveProgress: +a.moveProgress.toFixed(2),
+      inCombat,
+      general: a.generalName || null,
+      gen: a._gen || null,
+    };
+  }
+  // Enemy strength is shown at 100-soldier granularity normally — fine enough that
+  // combat losses are visible tick-by-tick. When one of our armies is adjacent
+  // (engaged in or about to engage in melee) we show the exact value so the player
+  // can read the fight in real time.
+  let step = 100;
+  if (ownCoords) {
+    for (let dy = -1; dy <= 1 && step === 100; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (ownCoords.has((a.y + dy) * 100000 + (a.x + dx))) { step = 1; break; }
+      }
+    }
+  }
+  const showStr = step === 1
+    ? Math.round(a.strength)
+    : Math.max(step, Math.round(a.strength / step) * step);
+  return {
+    id: a.id, ownerId: a.ownerId, x: a.x, y: a.y, type: a.type, name: "적군",
+    strength: showStr, state: a.state, fortLevel: a.fortLevel,
+    footprint: tileFootprint(a.strength),
+    trail: a.trail ? a.trail.slice(0, 6) : [],
+    moveProgress: +a.moveProgress.toFixed(2),
+    inCombat,
+    general: a.generalName || null,
+  };
+}
+
+function fillCircle(buf, w, h, cx, cy, r, val) {
+  const r2 = r * r;
+  for (let y = Math.max(0, cy - r); y <= Math.min(h - 1, cy + r); y++) {
+    for (let x = Math.max(0, cx - r); x <= Math.min(w - 1, cx + r); x++) {
+      const dx = x - cx, dy = y - cy;
+      if (dx * dx + dy * dy <= r2) {
+        const k = y * w + x;
+        if (buf[k] < val) buf[k] = val;
+      }
+    }
+  }
+}
+
+// Voronoi cell map (per-tile nearest-city index). Cities never move during a game,
+// so this only needs to be computed once per game; ownership changes don't affect
+// which cell a tile belongs to, only the colour. Cached on game._voronoiCellMap.
+function ensureVoronoi(game) {
+  if (game._voronoiCellMap) return;
+  const w = game.map.width, h = game.map.height;
+  const cells = game.cities;
+  // Int16 covers up to 32k cities; we have <100. If somehow zero cities, leave a
+  // sentinel-empty map so the lookup below skips harmlessly.
+  const cellMap = new Int16Array(w * h);
+  if (!cells.length) {
+    cellMap.fill(-1);
+    game._voronoiCellMap = cellMap;
+    return;
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let best = 0, bd = Infinity;
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        const dx = x - c.x, dy = y - c.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bd) { bd = d2; best = i; }
+      }
+      cellMap[row + x] = best;
+    }
+  }
+  game._voronoiCellMap = cellMap;
+}
+
+module.exports = { createGame, applyOrder };

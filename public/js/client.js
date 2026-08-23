@@ -1,0 +1,322 @@
+"use strict";
+
+window.SAM = window.SAM || {};
+const state = window.SAM;
+
+// Auto-reconnect with retry — Socket.IO defaults already do this but make it
+// explicit so mobile screen-off / network-blip recoveries are predictable.
+state.socket = io({
+  reconnection: true,
+  reconnectionDelay: 800,
+  reconnectionDelayMax: 4000,
+  reconnectionAttempts: Infinity,
+  timeout: 25000,
+});
+state.playerId = null;
+state.roomId = null;
+
+// Persist the active room+player so we can resume after disconnect/refresh.
+function rememberSession(roomId, playerId) {
+  state.playerId = playerId;
+  state.roomId = roomId;
+  try { localStorage.setItem("sam.session", JSON.stringify({ roomId, playerId, t: Date.now() })); } catch (e) {}
+}
+function forgetSession() {
+  try { localStorage.removeItem("sam.session"); } catch (e) {}
+}
+state.rememberSession = rememberSession;
+state.forgetSession = forgetSession;
+state.you = null;
+state.gameView = null;       // latest server snapshot
+state.selected = null;       // selected own army id
+state.pendingOrder = null;   // 'move' | 'attack' | 'spy' | etc.
+state.camera = { x: 0, y: 0, zoom: 32 }; // tile size in px
+state.factions = [];
+state.lastMyArmies = [];
+
+// Lobby + reconnection resume
+state.socket.on("connect", () => {
+  // Persist name in localStorage
+  const saved = localStorage.getItem("sam.name");
+  if (saved) document.getElementById("name").value = saved;
+
+  // If we have a stored session, attempt to resume. Server will reattach us to
+  // our previous slot if grace hasn't expired and the game is still alive.
+  let sess = null;
+  try { sess = JSON.parse(localStorage.getItem("sam.session") || "null"); } catch (e) {}
+  if (sess && sess.roomId && sess.playerId && Date.now() - (sess.t || 0) < 10 * 60 * 1000) {
+    state.socket.emit("game:resume", { roomId: sess.roomId, playerId: sess.playerId }, (res) => {
+      if (res?.ok) {
+        state.playerId = sess.playerId;
+        state.roomId = sess.roomId;
+        // Server will push room:state and (if game active) game:start + game:state.
+      } else {
+        // Stale session — drop it so the user lands in lobby cleanly.
+        forgetSession();
+      }
+    });
+  }
+});
+
+state.socket.on("lobby:rooms", (rooms) => {
+  const wrap = document.getElementById("rooms");
+  wrap.innerHTML = "";
+  if (!rooms.length) {
+    wrap.innerHTML = '<div class="muted small">대기 중인 방이 없습니다. 방을 만드세요.</div>';
+    return;
+  }
+  for (const r of rooms) {
+    if (r.started) continue;
+    const div = document.createElement("div");
+    div.className = "room";
+    div.innerHTML = `
+      <div>
+        <div class="meta">${r.id}</div>
+        <div class="muted small">${r.players.map((p) => p.name).join(", ")} (${r.players.length}/2)</div>
+      </div>`;
+    const btn = document.createElement("button");
+    btn.textContent = "참가";
+    btn.onclick = () => joinRoom(r.id);
+    div.appendChild(btn);
+    wrap.appendChild(div);
+  }
+});
+
+state.socket.on("room:state", (room) => {
+  state.roomId = room.id;
+  document.getElementById("roomId").textContent = room.id;
+  const wrap = document.getElementById("roomPlayers");
+  wrap.innerHTML = "";
+  for (const p of room.players) {
+    const div = document.createElement("div");
+    div.className = "player" + (p.ready ? " ready" : "");
+    const tag = p.isBot ? '<span class="muted small"> · AI</span>' : "";
+    const me = p.id === state.playerId ? '<span class="muted small"> (나)</span>' : "";
+    div.innerHTML = `<strong>${p.name}</strong>${tag}${me}`;
+    wrap.appendChild(div);
+  }
+  // Show host-only controls (add/remove bot, start) to the first non-bot player.
+  const hostId = (room.players.find((p) => !p.isBot) || {}).id;
+  const isHost = hostId === state.playerId;
+  const hc = document.getElementById("hostControls");
+  if (hc) hc.style.display = isHost ? "" : "none";
+  showScreen("room");
+});
+
+state.socket.on("game:start", () => {
+  state.cachedTiles = null;
+  state.cameraInitialized = false;
+  state.selected = null;
+  state.pendingOrder = null;
+  state._defeatShown = false;
+  state._lastSeasonIdx = undefined;
+  state.seasonBanner = null;
+  document.getElementById("winOverlay").classList.add("hidden");
+  showScreen("game");
+  setTimeout(() => window.SAM.resizeCanvas && window.SAM.resizeCanvas(), 50);
+});
+
+// Decode the server's RLE fog buffer (header 1) or raw passthrough (header 0)
+// back into a flat Uint8Array of per-tile visibility values.
+function decodeVis(raw, total) {
+  const src = raw instanceof Uint8Array ? raw
+    : new Uint8Array(raw instanceof ArrayBuffer ? raw : raw.buffer || raw);
+  if (src.length === 0) return new Uint8Array(total);
+  if (src[0] === 0) return src.subarray(1);
+  const out = new Uint8Array(total);
+  let oi = 0;
+  for (let i = 1; i + 2 < src.length + 1 && oi < total; i += 3) {
+    const v = src[i];
+    const run = src[i + 1] | (src[i + 2] << 8);
+    out.fill(v, oi, Math.min(total, oi + run));
+    oi += run;
+  }
+  return out;
+}
+
+state.socket.on("game:state", (view) => {
+  // Static map: server sends palette + u8 indices once; decode into the string
+  // tile-id array all the render/input code expects, then cache it.
+  if (view.map && view.map.tilesIdx && view.map.palette) {
+    const idxRaw = view.map.tilesIdx;
+    const idx = idxRaw instanceof Uint8Array ? idxRaw
+      : new Uint8Array(idxRaw instanceof ArrayBuffer ? idxRaw : idxRaw.buffer || idxRaw);
+    const pal = view.map.palette;
+    const tiles = new Array(idx.length);
+    for (let i = 0; i < idx.length; i++) tiles[i] = pal[idx[i]];
+    view.map.tiles = tiles;
+    state.cachedTiles = tiles;
+    state.cachedMapW = view.map.width;
+    state.cachedMapH = view.map.height;
+  } else if (view.map && view.map.tiles) {
+    state.cachedTiles = view.map.tiles;
+    state.cachedMapW = view.map.width;
+    state.cachedMapH = view.map.height;
+  } else if (state.cachedTiles && view.map) {
+    view.map.tiles = state.cachedTiles;
+    view.map.width = state.cachedMapW;
+    view.map.height = state.cachedMapH;
+  }
+  // Fog buffer arrives RLE-compressed — decode to flat Uint8Array.
+  if (view.vis && view.map) {
+    view.vis = decodeVis(view.vis, view.map.width * view.map.height);
+  }
+  state.gameView = view;
+  state.you = view.you;
+  state.factions = view.factions || [];
+  // 계절 전환 배너: 새 계절 진입 시 4.5초간 안내 오버레이.
+  if (view.season && state._lastSeasonIdx !== view.season.idx) {
+    if (state._lastSeasonIdx !== undefined) {
+      const info = [
+        { icon: "🌸", t: "봄이 왔습니다", s: "새로운 원정의 계절" },
+        { icon: "☀", t: "여름", s: "식량 생산 +10%" },
+        { icon: "🍂", t: "가을 — 추수", s: "식량 생산 +35%, 곳간을 채우십시오" },
+        { icon: "❄", t: "겨울", s: "식량 -45% · 행군 -18% · 야전 보급 -30% — 원정은 신중히" },
+      ][view.season.idx];
+      state.seasonBanner = { icon: info.icon, title: info.t, sub: info.s, until: Date.now() + 4500 };
+    }
+    state._lastSeasonIdx = view.season.idx;
+  }
+  // Center camera initially on home tile.
+  if (!state.cameraInitialized && view) {
+    state.cameraInitialized = true;
+    const me = view.factions.find((f) => f.id === view.you);
+    if (me && me.home) {
+      state.camera.x = me.home.x;
+      state.camera.y = me.home.y;
+    }
+  }
+  if (view.won) {
+    document.getElementById("winText").textContent =
+      view.won === view.you ? "승리!" : view.won === "draw" ? "무승부" : "패배...";
+    document.getElementById("winOverlay").classList.remove("hidden");
+  } else if (view.youEliminated && !state._defeatShown) {
+    // Player has lost their last city — game keeps running for survivors but
+    // for this user it's over. Surface the same overlay to take them to lobby.
+    state._defeatShown = true;
+    document.getElementById("winText").textContent = "패배 — 모든 성을 잃었습니다";
+    document.getElementById("winOverlay").classList.remove("hidden");
+  }
+  window.SAM.updateUI && window.SAM.updateUI();
+});
+
+function showScreen(name) {
+  for (const id of ["lobby", "room", "game"]) {
+    document.getElementById(id).classList.toggle("hidden", id !== name);
+  }
+  document.body.classList.toggle("in-game", name === "game");
+}
+state.showScreen = showScreen;
+
+function getName() {
+  const v = document.getElementById("name").value.trim() || "지휘관";
+  localStorage.setItem("sam.name", v);
+  return v;
+}
+
+document.getElementById("btnCreate").onclick = () => {
+  state.socket.emit("lobby:create",
+    { name: getName(), difficulty: state.difficulty },
+    (res) => {
+      if (res?.error) return alert(res.error);
+      rememberSession(res.roomId, res.playerId);
+    });
+};
+// AI count stepper (1..10).
+state.aiCount = 2;
+const aiDisp = document.getElementById("aiCountDisplay");
+function setAiCount(n) {
+  state.aiCount = Math.max(1, Math.min(10, n | 0));
+  if (aiDisp) aiDisp.textContent = String(state.aiCount);
+}
+const _btnMinus = document.getElementById("btnAiMinus");
+const _btnPlus = document.getElementById("btnAiPlus");
+if (_btnMinus) _btnMinus.onclick = () => setAiCount(state.aiCount - 1);
+if (_btnPlus) _btnPlus.onclick = () => setAiCount(state.aiCount + 1);
+
+// Difficulty.
+state.difficulty = "normal";
+const DIFF_HINTS = {
+  easy:   "쉬움: 자원·병력 −30%, 공격 자제",
+  normal: "보통: 균형 잡힌 AI",
+  hard:   "어려움: 자원·병력 +50%, 공격적이고 빠른 확장",
+  brutal: "극악: 자원·병력 +120%, 매우 공격적, 즉시 진군",
+};
+function setDiff(d) {
+  state.difficulty = d;
+  document.querySelectorAll(".diff").forEach((x) => x.classList.toggle("active", x.dataset.diff === d));
+  const hint = document.getElementById("diffHint");
+  if (hint) hint.textContent = DIFF_HINTS[d] || "";
+}
+document.querySelectorAll(".diff").forEach((b) => {
+  b.onclick = () => setDiff(b.dataset.diff);
+});
+
+document.getElementById("btnSolo").onclick = () => {
+  state.socket.emit("lobby:create-solo",
+    { name: getName(), aiCount: state.aiCount, difficulty: state.difficulty },
+    (res) => {
+      if (res?.error) return alert(res.error);
+      rememberSession(res.roomId, res.playerId);
+    });
+};
+document.getElementById("btnRefresh").onclick = () => {
+  state.socket.emit("lobby:list");
+};
+function joinRoom(roomId) {
+  state.socket.emit("lobby:join", { roomId, name: getName() }, (res) => {
+    if (res?.error) return alert(res.error);
+    rememberSession(res.roomId, res.playerId);
+  });
+}
+state.joinRoom = joinRoom;
+
+document.getElementById("btnReady").onclick = () => {
+  state.ready = !state.ready;
+  state.socket.emit("room:ready", { ready: state.ready });
+};
+document.getElementById("btnLeave").onclick = () => {
+  state.socket.emit("room:leave");
+  state.ready = false;
+  forgetSession();
+  showScreen("lobby");
+};
+
+document.getElementById("btnAddBot").onclick = () => {
+  state.socket.emit("room:add-bot");
+};
+document.getElementById("btnRemoveBot").onclick = () => {
+  state.socket.emit("room:remove-bot");
+};
+document.getElementById("btnStartGame").onclick = () => {
+  state.socket.emit("room:start");
+};
+document.getElementById("btnBackToLobby").onclick = () => {
+  state.socket.emit("room:leave");
+  document.getElementById("winOverlay").classList.add("hidden");
+  state.gameView = null;
+  state.cameraInitialized = false;
+  state.ready = false;
+  forgetSession();
+  showScreen("lobby");
+};
+
+document.querySelectorAll(".speed").forEach((b) => {
+  b.onclick = () => {
+    const sp = parseFloat(b.dataset.speed);
+    state.socket.emit("game:speed", { speed: sp });
+    if (state.gameView) state.gameView.speed = sp;
+    if (state.updateUI) state.updateUI();
+  };
+});
+
+// sendOrder(order, optimisticFn?)
+//   optimisticFn(view) is called synchronously before the next server snapshot arrives,
+//   so UI can reflect user intent immediately (no 200ms latency).
+state.sendOrder = function (order, optimistic) {
+  state.socket.emit("game:order", order);
+  if (typeof optimistic === "function" && state.gameView) {
+    try { optimistic(state.gameView); } catch (e) { console.error(e); }
+  }
+  if (state.updateUI) state.updateUI();
+};

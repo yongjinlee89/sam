@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+<meta name="theme-color" content="#1a1410" />
+<title>삼국 황제 시뮬레이션</title>
+<link rel="stylesheet" href="/css/style.css?v=20260515" />
+</head>
+<body>
+
+<div id="orientationHint"><span class="icon">📱</span>가로 모드를 추천합니다</div>
+
+<div id="lobby" class="screen">
+  <div class="panel">
+    <h1>삼국 시뮬레이션 <span style="font-size:13px; color:#d9a83a; vertical-align:middle">대륙확장판 v2</span></h1>
+    <p class="muted">황제는 큰 그림을, 군사는 알아서.</p>
+    <p class="muted small" style="color:#9a8868">
+      ✦ 5배 대륙 · 장수 40인 등용 · 계절 순환 · 협공/돌격/추격 전투 · 군중 묘사 · 농지/관청
+    </p>
+
+    <label>지휘관 이름</label>
+    <input type="text" id="name" maxlength="16" placeholder="예: 조조" />
+
+    <label>AI 세력 수 (1 – 10)</label>
+    <div class="ord-row">
+      <button id="btnAiMinus" class="ghost" style="flex:0 0 44px">−</button>
+      <div id="aiCountDisplay" style="flex:1; text-align:center; padding:8px; background:#0e0a08; border:1px solid #3a2a1c; border-radius:6px; font-size:18px; font-weight:700; color:#e9c779;">2</div>
+      <button id="btnAiPlus" class="ghost" style="flex:0 0 44px">+</button>
+    </div>
+
+    <label>난이도</label>
+    <div class="ord-row">
+      <button class="diff" data-diff="easy">쉬움</button>
+      <button class="diff active" data-diff="normal">보통</button>
+      <button class="diff" data-diff="hard">어려움</button>
+      <button class="diff" data-diff="brutal">극악</button>
+    </div>
+    <p class="muted small" id="diffHint">보통: 균형 잡힌 AI</p>
+
+    <div class="row">
+      <button id="btnSolo">혼자 시작 (vs AI)</button>
+    </div>
+    <div class="row">
+      <button id="btnCreate">방 만들기 (멀티)</button>
+      <button id="btnRefresh" class="ghost">새로고침</button>
+    </div>
+    <p class="muted small">멀티: 최대 5인 + AI. 방장이 AI/난이도를 정합니다.</p>
+
+    <h3>대기 중인 방</h3>
+    <div id="rooms"></div>
+  </div>
+</div>
+
+<div id="room" class="screen hidden">
+  <div class="panel">
+    <h2>대기실 <span id="roomId" class="muted small"></span></h2>
+    <div id="roomPlayers"></div>
+    <div class="row">
+      <button id="btnReady">준비</button>
+      <button id="btnLeave" class="ghost">나가기</button>
+    </div>
+    <div class="row" id="hostControls" style="display:none">
+      <button id="btnAddBot" class="ghost">AI 추가</button>
+      <button id="btnRemoveBot" class="ghost">AI 제거</button>
+      <button id="btnStartGame">게임 시작</button>
+    </div>
+    <p class="muted small">최대 5인. 방장이 AI를 추가/제거하고 시작 버튼을 눌러 시작합니다.</p>
+  </div>
+</div>
+
+<div id="game" class="screen hidden">
+  <div id="hud-top">
+    <div class="hud-block">
+      <span id="hudDay">Day 1</span>
+      <span id="hudGold" class="res">💰 0</span>
+      <span id="hudFood" class="res">🌾 0</span>
+      <span id="hudManpower" class="res">⚔ 0</span>
+      <span id="hudSpeed">▶ 1x</span>
+    </div>
+    <div class="hud-block right">
+      <button id="btnArmies" class="ghost">군사</button>
+      <button id="btnEmpire" class="ghost">황제</button>
+      <button class="speed" data-speed="0">⏸</button>
+      <button class="speed" data-speed="10">1x</button>
+      <button class="speed" data-speed="20">2x</button>
+      <button class="speed" data-speed="50">5x</button>
+      <button class="speed" data-speed="100">10x</button>
+    </div>
+  </div>
+
+  <canvas id="canvas"></canvas>
+  <canvas id="minimap" width="240" height="150"></canvas>
+
+  <!-- Right side panel: army or city info -->
+  <div id="hud-side">
+    <div id="armyInfo">
+      <div class="muted small">유닛/도시를 클릭하세요</div>
+    </div>
+    <div id="orders" class="hidden">
+      <div class="ord-row">
+        <button data-order="move">이동</button>
+        <button data-order="attack">공격</button>
+        <button data-order="defend">수비</button>
+      </div>
+      <div class="ord-row">
+        <button data-order="build">보루 건설</button>
+        <button data-order="retreat">후퇴</button>
+        <button data-order="skirmish">교란</button>
+      </div>
+      <div class="ord-row">
+        <button data-order="split">분할</button>
+        <button data-order="merge">합병</button>
+        <button data-order="spy">세작(50G)</button>
+      </div>
+      <div class="group-label" style="margin-top:8px">위임 방침</div>
+      <div class="ord-row">
+        <button data-policy="manual">직접</button>
+        <button data-policy="guard">수비</button>
+        <button data-policy="expand">평정</button>
+        <button data-policy="conquer">공격</button>
+      </div>
+      <div id="armyPolicyHint" class="muted small"></div>
+    </div>
+
+    <div id="cityPanel" class="hidden">
+      <div id="cityHeader"></div>
+      <div id="cityStats"></div>
+      <h4>건설/모병</h4>
+      <div id="cityActions"></div>
+      <h4 style="margin-top:8px">대기열</h4>
+      <ul id="cityQueue"></ul>
+      <div class="muted small" id="cityFoot"></div>
+    </div>
+
+    <div id="eventLog">
+      <h4>전령</h4>
+      <ul id="events"></ul>
+    </div>
+  </div>
+
+  <!-- Army roster modal -->
+  <div id="armiesModal" class="overlay hidden">
+    <div class="panel" style="width: min(620px, 96vw); max-height: 94vh;">
+      <h2>군사</h2>
+      <div id="armiesSummary" class="muted small"></div>
+      <div id="armiesBars" style="margin: 8px 0 10px;"></div>
+
+      <h4 style="margin-top:6px">동원 (예비군 → 부대)</h4>
+      <div id="armiesNewForm"></div>
+      <p class="muted small" style="margin-top:4px">동원 시 황제 정책의 위임 비율(수비/평정/공격)에 맞춰 자동으로 임무가 배정됩니다.</p>
+
+      <h4 style="margin-top:14px">부대 목록</h4>
+      <div id="armiesList" style="max-height: 38vh; overflow-y: auto;"></div>
+      <p class="muted small" style="margin-top:8px">행 클릭 → 지도에서 해당 부대 보기. 임무 버튼으로 즉시 재배치.</p>
+      <div class="row">
+        <button id="btnArmiesClose">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Empire policy modal -->
+  <div id="empireModal" class="overlay hidden">
+    <div class="panel">
+      <h2>제국 정책</h2>
+      <div id="empireBody">
+        <div id="empireStats" class="muted small" style="margin-bottom:4px"></div>
+        <div id="empireGenerals" style="margin-bottom:8px"></div>
+        <h4>세금</h4>
+        <div class="ord-row">
+          <button class="pol" data-pol="tax" data-val="low">경세 (×0.6)</button>
+          <button class="pol" data-pol="tax" data-val="medium">평세 (×1.0)</button>
+          <button class="pol" data-pol="tax" data-val="high">중세 (×1.55)</button>
+        </div>
+        <p class="muted small">세금이 무거우면 사기 −0.6, 가벼우면 +0.4</p>
+
+        <h4 style="margin-top:12px">징병</h4>
+        <div class="ord-row">
+          <button class="pol" data-pol="conscript" data-val="low">완징 (×0.5)</button>
+          <button class="pol" data-pol="conscript" data-val="medium">평징 (×1.0)</button>
+          <button class="pol" data-pol="conscript" data-val="high">강징 (×1.9)</button>
+        </div>
+        <p class="muted small">강징은 인구 만족도 −0.4</p>
+
+        <h4 style="margin-top:14px">전군 위임</h4>
+        <div class="ord-row">
+          <button id="btnDelegateOff">직접 지휘</button>
+          <button id="btnDelegateOn">전군 위임</button>
+        </div>
+        <p class="muted small">ON: 신규 부대가 아래 비율에 맞춰 자동 위임됩니다.</p>
+
+        <h4 style="margin-top:10px">위임 비율 (수비/평정/공격)</h4>
+        <div id="roleRatioBars" class="ord-row" style="gap:6px">
+          <div data-r="guard" style="flex:1; text-align:center">
+            <div class="muted small">수비</div>
+            <div class="ord-row" style="gap:2px">
+              <button class="ratio" data-r="guard" data-v="0">0</button>
+              <button class="ratio" data-r="guard" data-v="20">20</button>
+              <button class="ratio" data-r="guard" data-v="40">40</button>
+              <button class="ratio" data-r="guard" data-v="60">60</button>
+              <button class="ratio" data-r="guard" data-v="80">80</button>
+            </div>
+          </div>
+        </div>
+        <div id="roleRatioBars2" class="ord-row" style="gap:6px">
+          <div style="flex:1; text-align:center">
+            <div class="muted small">평정</div>
+            <div class="ord-row" style="gap:2px">
+              <button class="ratio" data-r="expand" data-v="0">0</button>
+              <button class="ratio" data-r="expand" data-v="20">20</button>
+              <button class="ratio" data-r="expand" data-v="40">40</button>
+              <button class="ratio" data-r="expand" data-v="60">60</button>
+              <button class="ratio" data-r="expand" data-v="80">80</button>
+            </div>
+          </div>
+        </div>
+        <div id="roleRatioBars3" class="ord-row" style="gap:6px">
+          <div style="flex:1; text-align:center">
+            <div class="muted small">공격</div>
+            <div class="ord-row" style="gap:2px">
+              <button class="ratio" data-r="conquer" data-v="0">0</button>
+              <button class="ratio" data-r="conquer" data-v="20">20</button>
+              <button class="ratio" data-r="conquer" data-v="40">40</button>
+              <button class="ratio" data-r="conquer" data-v="60">60</button>
+              <button class="ratio" data-r="conquer" data-v="80">80</button>
+            </div>
+          </div>
+        </div>
+        <p class="muted small" id="ratioSummary">현재: 수비 40 / 평정 40 / 공격 20</p>
+        <div class="row">
+          <button id="btnDelegateApply" class="ghost">기존 부대도 즉시 재편</button>
+        </div>
+
+        <h4 style="margin-top:14px">공격 대상 세력</h4>
+        <div id="conquerTargetRow" class="ord-row" style="flex-wrap:wrap; gap:6px"></div>
+        <p class="muted small">공격 위임을 받은 부대는 이 세력의 도시만 공략합니다 (전체 = 모든 비우방).</p>
+
+        <h4 style="margin-top:14px">내정 위임</h4>
+        <div class="ord-row">
+          <button id="btnInternalOff">수동 내정</button>
+          <button id="btnInternalOn">내정 위임</button>
+        </div>
+        <div class="ord-row">
+          <button class="pol" data-pol="internalMode" data-val="stable">안정 (인구·생산)</button>
+          <button class="pol" data-pol="internalMode" data-val="warprep">전쟁 준비 (병영)</button>
+        </div>
+        <p class="muted small">내정 위임 ON: 도시들이 모드에 맞춰 자동으로 건물을 짓습니다.</p>
+
+        <h4 style="margin-top:14px">자동 편성</h4>
+        <div class="ord-row">
+          <button id="btnAutoFormOff">수동</button>
+          <button id="btnAutoFormOn">자동 편성</button>
+        </div>
+        <p class="muted small">자동: 도시별로 매일 자원 여유에 맞춰 새 부대를 자동 편성. 부대 수 제한은 없습니다.</p>
+      </div>
+      <div class="row">
+        <button id="btnEmpireClose">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="hud-bottom">
+    <div id="hint" class="muted small">도시/유닛 클릭. 빈 곳 더블 클릭으로 이동. 두 손가락으로 확대/축소.</div>
+  </div>
+
+  <div id="winOverlay" class="overlay hidden">
+    <div class="panel">
+      <h2 id="winText">승리</h2>
+      <button id="btnBackToLobby">로비로</button>
+    </div>
+  </div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/js/client.js?v=20260515"></script>
+<script src="/js/renderer.js?v=20260515"></script>
+<script src="/js/input.js?v=20260515"></script>
+<script src="/js/ui.js?v=20260515"></script>
+</body>
+</html>

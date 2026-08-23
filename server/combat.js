@@ -1,0 +1,276 @@
+"use strict";
+
+const { tileAt } = require("./map");
+
+// Realistic-ish combat simulation:
+// - Two armies in adjacent tiles engage, exchanging casualties per tick.
+// - Frontage (contact area) caps how many soldiers can engage at once.
+//   Tile size scales with army size (sqrt of strength), so frontage = min footprint of two armies.
+// - Modifiers: terrain (defender's tile), morale, fatigue, supply, training, formation,
+//   unit type matchup, fortifications, flanking.
+// - Casualties are exchanged via lanchester-square-ish but bounded by frontage.
+
+function tileFootprint(strength) {
+  // Tile-radius for visual + frontage. 2026-05: rebased /800 → /600 so大軍
+  // sprawl across multiple tiles visibly. Combat frontage scales with this too,
+  // so massive battles resolve dramatically rather than poking at single tiles.
+  // 500=0.91  1k=1.29  2k=1.83  5k=2.89  10k=4.08  20k=5.77  50k=9.13  100k=12.91
+  return Math.max(1, Math.sqrt(strength / 600));
+}
+
+function frontageOf(att, def) {
+  // Smaller side caps the front, but attacker rotates fresh men in over time.
+  const r = Math.min(tileFootprint(att.strength), tileFootprint(def.strength));
+  return Math.max(40, r * 700);
+}
+
+function unitTypeAdvantage(attType, defType) {
+  // Two unit types: infantry vs cavalry. Cavalry has a flat edge in open engagements
+  // (charge bonus); pay-off balance is via gold cost (cavalry 3.5× more per soldier).
+  const m = {
+    infantry: { infantry: 1.0,  cavalry: 0.88 },
+    cavalry:  { infantry: 1.20, cavalry: 1.0 },
+  };
+  return (m[attType] && m[attType][defType]) || 1.0;
+}
+
+function stanceMods(army) {
+  // 2026-05 sixth pass: defender bonuses dialed back from overshoot.
+  // Previous: defend 1.35, fortified 1.50 — felt impossible to capture.
+  // Now: defend 1.25, fortified 1.38. Still meaningful reward for digging in,
+  // but conquest is achievable with a 1.5-2× force advantage.
+  switch (army.state) {
+    case "march":     return { atk: 0.95, def: 0.80 };
+    case "defend":    return { atk: 0.88, def: 1.25 };
+    case "build":     return { atk: 0.50, def: 1.15 };
+    case "fortified": return { atk: 0.88, def: 1.38 };
+    case "attack":    return { atk: 1.18, def: 0.90 };
+    case "retreat":   return { atk: 0.40, def: 0.55 };
+    case "skirmish":  return { atk: 1.05, def: 1.00 };
+    default:          return { atk: 1.0, def: 1.0 };
+  }
+}
+
+function moraleFactor(m) {
+  // morale 0..100. <20 = rout risk, >80 = inspired. Maps to 0.55..1.20.
+  return 0.55 + (m / 100) * 0.65;
+}
+
+function fatigueFactor(f) {
+  // fatigue 0..100. Higher = worse.
+  return 1.0 - (f / 100) * 0.35;
+}
+
+function supplyFactor(s) {
+  // supplyDays remaining. Below 0 = starving, above = full.
+  if (s >= 3) return 1.0;
+  if (s <= -3) return 0.45;
+  return 0.45 + ((s + 3) / 6) * 0.55;
+}
+
+function trainingFactor(t) {
+  // 0..100 -> 0.7..1.25
+  return 0.7 + (t / 100) * 0.55;
+}
+
+// Distance from attacker to nearest friendly city. Models supply train length,
+// communication lag, fresh-troop reserves. Up to 15 tiles is "home theater" with
+// no penalty; 35+ tiles is deep into hostile territory at 0.75× combat power.
+function overExtendPenalty(game, att) {
+  if (!game || !att.ownerId || !game.cities) return 1.0;
+  let minD = Infinity;
+  for (const c of game.cities) {
+    if (c.ownerId !== att.ownerId) continue;
+    const d = Math.max(Math.abs(c.x - att.x), Math.abs(c.y - att.y));
+    if (d < minD) { minD = d; if (d <= 15) break; }
+  }
+  if (!isFinite(minD)) return 0.80; // no cities — totally homeless army
+  if (minD <= 15) return 1.0;
+  if (minD >= 35) return 0.75;
+  return 1.0 - ((minD - 15) / 20) * 0.25;
+}
+
+// Rout multiplier on casualties. Broken-morale units take far more losses
+// per tick — gives losing-side armies a real "collapse" curve rather than
+// the linear bleed that makes battles drag forever. Encourages comebacks
+// (winning side wraps up fast) and faster decisive engagements.
+function routMul(u) {
+  if (u.morale < 12) return 1.60;
+  if (u.morale < 30) return 1.25;
+  return 1.0;
+}
+
+// Compute power per side, then casualties per tick.
+// dtSec = sim seconds elapsed this tick.
+// `game` is optional and only used for overExtendPenalty (city lookup); older
+// callers that pass nothing will simply skip the penalty.
+// `opts` (2026-05 grand update) carries combat-reality context:
+//   flankers          — distinct enemy armies pressing the defender (≥1)
+//   attackerEngageAge — sim-seconds since the attacker first made contact
+function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
+  const atkTile = tileAt(map, att.x, att.y);
+  const defTile = tileAt(map, def.x, def.y);
+  if (!atkTile || !defTile) return { attLoss: 0, defLoss: 0 };
+
+  const attStance = stanceMods(att);
+  const defStance = stanceMods(def);
+
+  const matchup = unitTypeAdvantage(att.type, def.type);
+
+  // Baseline fort bonus per level — 0.10 → 0.12 (still meaningful, less harsh).
+  let fortBonus = def.fortLevel ? 1.0 + 0.12 * def.fortLevel : 1.0;
+
+  // Defender on their own city tile gets stacked bonuses on top of the baseline:
+  // stone-walls add +0.08/level (so walls go from +0.10 base → +0.18 effective),
+  // capital adds +0.20, watchtower adds +0.05/level for spotting, and a flat
+  // home-soil ×1.35 multiplier for militia/civilians/familiar streets. A maxed
+  // capital ends up around 2.4× per soldier — historically appropriate.
+  let cityDefMul = 1.0;
+  if (defenderCity && defenderCity.ownerId === def.ownerId) {
+    const walls = defenderCity.buildings ? defenderCity.buildings.walls : 0;
+    // 2026-05 sixth pass: defender values dialed back. wall 0.12 → 0.10,
+    // capital +0.30 → +0.22, watchtower 0.08 → 0.06, home-soil 1.55 → 1.42.
+    // Max capital (walls 3, tower 3, capital, fort 2):
+    //   fortBonus = 1 + 0.12*2 + 0.10*3 + 0.22 + 0.06*3 = 1.94
+    //   cityDefMul = 1.42
+    //   → 2.76× per soldier (vs 3.41× over-buff, vs 2.35× original)
+    fortBonus += 0.10 * walls;
+    if (defenderCity.isCapital) fortBonus += 0.22;
+    if (defenderCity.buildings && defenderCity.buildings.watchtower > 0) {
+      fortBonus += 0.06 * defenderCity.buildings.watchtower;
+    }
+    cityDefMul = 1.42;
+  }
+
+  // Overextension: an attacker far from any of own cities fights at -25%.
+  // Defender is always at home theater (they ARE the home), so only attacker
+  // carries this penalty.
+  const overExtend = game ? overExtendPenalty(game, att) : 1.0;
+
+  // 장수 보정 (2026-05): 무력 drives attack, 통솔 drives defense. Stats are
+  // centered at 60 — a legendary 97-무력 commander adds ~+15% attack, a poor
+  // 40-무력 one costs -8%. Unled armies fight at baseline.
+  const attGenMul = att._gen ? 1 + (att._gen.war - 60) * 0.004 : 1.0;
+  const defGenMul = def._gen ? 1 + (def._gen.lead - 60) * 0.003 : 1.0;
+
+  // Attacker's attack mod from their tile (e.g., charging from hill is fine; from marsh is bad).
+  const attBase = att.strength
+    * attStance.atk
+    * moraleFactor(att.morale)
+    * fatigueFactor(att.fatigue)
+    * supplyFactor(att.supplyDays)
+    * trainingFactor(att.training)
+    * atkTile.attackMod
+    * matchup
+    * overExtend
+    * attGenMul;
+
+  const defBase = def.strength
+    * defStance.def
+    * moraleFactor(def.morale)
+    * fatigueFactor(def.fatigue)
+    * supplyFactor(def.supplyDays)
+    * trainingFactor(def.training)
+    * defTile.defenseMod
+    * fortBonus
+    * cityDefMul
+    * defGenMul
+    * (1 / Math.max(0.5, matchup));
+
+  // Footprint-based frontage: smaller side caps the front. Attacker rotates fresh men
+  // through (effective engaged scales with attacker size, capped by 2x defender frontage).
+  const rA = tileFootprint(att.strength);
+  const rB = tileFootprint(def.strength);
+  const baseFront = Math.max(40, Math.min(rA, rB) * 700);
+  const defEng = Math.min(def.strength, baseFront);
+  const attEng = Math.min(att.strength, Math.max(baseFront, Math.min(rA * 700, baseFront * 2)));
+
+  const attPerMan = attBase / Math.max(1, att.strength);
+  const defPerMan = defBase / Math.max(1, def.strength);
+
+  // 2026-05 fourth pass: 0.0038 → 0.0015. Player asked for "much longer"
+  // battles. A balanced 1k-vs-1k bout now runs ~15 sim days — a proper
+  // campaign-length engagement. Fatigue caps at 100 within ~80 sec which
+  // shaves another 35% off the kill rate for the second half, so the tail
+  // of a battle drags even more (matches "armies bled out over weeks").
+  const baseRate = 0.0015;
+  // Defender takes losses in proportion to attackers engaged (more attackers = more pressure).
+  // Attacker takes losses in proportion to defenders engaged (limited by frontage).
+  const noiseFactor = 0.85 + Math.random() * 0.3;
+  let attLoss = defEng * baseRate * (defPerMan / Math.max(0.1, attPerMan)) * dtSec * noiseFactor;
+  let defLoss = attEng * baseRate * (attPerMan / Math.max(0.1, defPerMan)) * dtSec * noiseFactor;
+
+  // === Combat-reality modifiers (2026-05 grand update) ===
+  const o = opts || {};
+
+  // Flanking / encirclement: each additional distinct army pressing the
+  // defender adds +12% to their casualties (cap +36% at 4 armies). Models
+  // divided frontage, threatened flanks, and morale strain of being surrounded.
+  if (o.flankers > 1) {
+    const flankMul = 1 + Math.min(0.36, (o.flankers - 1) * 0.12);
+    defLoss *= flankMul;
+    // Being surrounded also drains morale faster (resolve below applies it).
+    def.morale = Math.max(0, def.morale - 0.05 * (o.flankers - 1) * dtSec);
+  }
+
+  // Charge phase: the first ~8 sim-seconds of a fresh engagement. Cavalry hits
+  // hardest on the charge (lance impact), infantry gets a modest first-clash
+  // edge. After the charge window, melee settles into the grind rates.
+  if (o.attackerEngageAge != null && o.attackerEngageAge < 8) {
+    defLoss *= att.type === "cavalry" ? 1.35 : 1.10;
+  }
+
+  // Pursuit: broken or retreating defenders are easy prey. Cavalry excels at
+  // running down routers (×1.5); infantry can only harry (×1.15). This is what
+  // historically turned battles into massacres — and it makes winning decisive.
+  const defBroken = def.state === "retreat" || def.morale < 12;
+  if (defBroken) {
+    defLoss *= att.type === "cavalry" ? 1.5 : 1.15;
+  }
+
+  // Rout — broken-morale units shed strength much faster. Lets decisive fights
+  // actually decide instead of bleeding linearly forever, and gives comebacks
+  // teeth (the loser collapses, doesn't slow-bleed). Applies to the loss the
+  // unit TAKES (so low-morale att takes more from def, and vice versa).
+  attLoss *= routMul(att);
+  defLoss *= routMul(def);
+  if (attLoss > att.strength) attLoss = att.strength;
+  if (defLoss > def.strength) defLoss = def.strength;
+
+  // Morale damage scales with PERCENTAGE losses (so a big attacker losing 5% doesn't tank
+  // morale faster than the defender losing 8%). The "we're losing" bonus also compares by %.
+  const attLossPct = attLoss / Math.max(1, att.strength);
+  const defLossPct = defLoss / Math.max(1, def.strength);
+  // 2026-05 fifth pass: morale loss per kill 50 → 35, time-drag 0.04 → 0.02.
+  // Battles last long; previous tuning had morale collapsing well before
+  // attrition decided things. Now sustained engagements keep both sides
+  // fighting at moderate morale rather than routing prematurely.
+  const attMoraleHit = attLossPct * 35 + (defLossPct < attLossPct ? 0.02 : 0) * dtSec;
+  const defMoraleHit = defLossPct * 35 + (attLossPct < defLossPct ? 0.02 : 0) * dtSec;
+
+  att.morale = Math.max(0, att.morale - attMoraleHit);
+  def.morale = Math.max(0, def.morale - defMoraleHit);
+
+  // 2026-05 fifth pass: fatigue accumulation halved. With baseRate 0.0015 a
+  // 1k vs 1k bout runs ~15 sim-days; at 1.2/sec attacker hit 100 within ~1.5
+  // sim-days and stayed pegged there for the rest of the fight. Now they cap
+  // at the midpoint, leaving room for tactical respite to actually matter.
+  att.fatigue = Math.min(100, att.fatigue + 0.55 * dtSec);
+  def.fatigue = Math.min(100, def.fatigue + 0.40 * dtSec);
+
+  // Mark combat for downstream "do not interrupt" logic.
+  att._lastCombatT = (att._lastCombatT || 0);
+  def._lastCombatT = (def._lastCombatT || 0);
+
+  return { attLoss, defLoss, attBase, defBase, attEng, defEng };
+}
+
+module.exports = {
+  resolveBattle,
+  tileFootprint,
+  frontageOf,
+  moraleFactor,
+  fatigueFactor,
+  supplyFactor,
+  trainingFactor,
+};
