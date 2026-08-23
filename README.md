@@ -106,3 +106,20 @@ public/
 ## 휴대폰 동시 접속
 
 서버를 띄운 PC에서 방화벽이 3000 포트 인바운드를 허용해야 합니다 (Windows Defender 방화벽). 휴대폰을 같은 Wi-Fi에 두고 PC의 IPv4 주소(`ipconfig`로 확인)로 `http://<IP>:3000` 접속하면 됩니다.
+
+## 온라인 배포
+
+서버가 필요한 게임이라 GitHub Pages로는 동작하지 않습니다. 아래 두 가지 중 하나로 배포하세요.
+
+### Render (무료 플랜)
+1. [Render Blueprints](https://dashboard.render.com/blueprints) → New Blueprint Instance
+2. 이 저장소를 선택하면 `render.yaml`을 자동으로 읽습니다
+3. 배포 후 `https://<서비스명>.onrender.com` 으로 접속
+
+무료 플랜은 15분간 요청이 없으면 인스턴스가 잠들고, 다음 접속 시 깨어나는 데 30초 정도 걸립니다.
+
+### Hugging Face Spaces (Docker SDK)
+1. New Space → SDK는 **Docker**, 하드웨어는 무료 CPU basic
+2. 이 저장소를 push 하면 `Dockerfile`로 빌드됩니다 (포트 7860)
+
+두 경우 모두 포트는 `PORT` 환경변수를 따르고, 헬스체크는 `/healthz` 입니다.

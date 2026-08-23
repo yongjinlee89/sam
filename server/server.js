@@ -24,6 +24,9 @@ const io = new Server(server, {
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
 app.use(express.static(PUBLIC_DIR));
 
+// Hosting platforms (Render, HF Spaces) poll this to decide the instance is up.
+app.get("/healthz", (_req, res) => res.status(200).send("ok"));
+
 const PORT = process.env.PORT || 3000;
 
 const MAX_PLAYERS = 11;       // total room (humans + bots)
