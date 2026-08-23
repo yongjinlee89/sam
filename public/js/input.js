@@ -159,6 +159,44 @@ function handleClick(sx, sy) {
     return;
   }
 
+  // 계략: "strat:<kind>". 매복은 타일, 나머지는 적 부대(병량 소각은 적 도시도 가능).
+  if (typeof state.pendingOrder === "string" && state.pendingOrder.startsWith("strat:")) {
+    const kind = state.pendingOrder.slice("strat:".length);
+    state.pendingOrder = null;
+    if (state.selected && state.selected.kind === "army") {
+      const armyId = state.selected.id;
+      if (kind === "ambush") {
+        state.sendOrder({ type: "stratagem", kind, armyId, x: tx, y: ty });
+      } else {
+        // 공격 명령과 같은 관대한 히트 판정 — 부대 표식 근처를 누르면 잡힌다.
+        let best = null, bestD = Infinity;
+        for (const a of state.gameView.armies) {
+          if (a.ownerId === state.you) continue;
+          const d = Math.hypot(a.x - tile.x, a.y - tile.y);
+          const hit = Math.max(2.0, (a.footprint || 1) + 0.9);
+          if (d <= hit && d < bestD) { bestD = d; best = a; }
+        }
+        if (best) {
+          state.sendOrder({ type: "stratagem", kind, armyId, targetArmyId: best.id });
+        } else if (kind === "raid") {
+          // 부대가 없으면 도시 창고를 노린 것으로 본다.
+          let bestC = null, bestCD = Infinity;
+          for (const c of state.gameView.cities) {
+            if (c.ownerId === state.you || !c.ownerId) continue;
+            const d = Math.hypot(c.x - tile.x, c.y - tile.y);
+            if (d <= 2.5 && d < bestCD) { bestCD = d; bestC = c; }
+          }
+          if (bestC) state.sendOrder({ type: "stratagem", kind, armyId, x: bestC.x, y: bestC.y });
+          else state.toast("적 부대나 적 도시를 지정하세요", true);
+        } else {
+          state.toast("적 부대를 지정하세요", true);
+        }
+      }
+    }
+    window.SAM.updateUI && window.SAM.updateUI();
+    return;
+  }
+
   // Other army-targeted orders
   if (state.pendingOrder && state.selected && state.selected.kind === "army") {
     const armyId = state.selected.id;

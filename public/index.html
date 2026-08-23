@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#1a1410" />
 <title>삼국 황제 시뮬레이션</title>
-<link rel="stylesheet" href="/css/style.css?v=20260515" />
+<link rel="stylesheet" href="/css/style.css?v=20260823" />
 </head>
 <body>
 
@@ -73,6 +73,7 @@
   <div id="hud-top">
     <div class="hud-block">
       <span id="hudDay">Day 1</span>
+      <span id="hudWeather" class="res" title="오늘의 날씨">☀ 맑음</span>
       <span id="hudGold" class="res">💰 0</span>
       <span id="hudFood" class="res">🌾 0</span>
       <span id="hudManpower" class="res">⚔ 0</span>
@@ -81,6 +82,7 @@
     <div class="hud-block right">
       <button id="btnArmies" class="ghost">군사</button>
       <button id="btnEmpire" class="ghost">황제</button>
+      <button id="btnDiplo" class="ghost">외교<span id="diploBadge" class="badge hidden">0</span></button>
       <button class="speed" data-speed="0">⏸</button>
       <button class="speed" data-speed="10">1x</button>
       <button class="speed" data-speed="20">2x</button>
@@ -113,6 +115,16 @@
         <button data-order="merge">합병</button>
         <button data-order="spy">세작(50G)</button>
       </div>
+      <div class="group-label" style="margin-top:8px">계략 <span id="stratState" class="muted small"></span></div>
+      <div class="ord-row">
+        <button data-strat="fire">🔥 화공</button>
+        <button data-strat="ambush">🏹 매복</button>
+      </div>
+      <div class="ord-row">
+        <button data-strat="rumor">📜 유언비어</button>
+        <button data-strat="raid">🌾 병량소각</button>
+      </div>
+      <div id="stratHint" class="muted small"></div>
       <div class="group-label" style="margin-top:8px">위임 방침</div>
       <div class="ord-row">
         <button data-policy="manual">직접</button>
@@ -259,6 +271,26 @@
     </div>
   </div>
 
+  <!-- Diplomacy modal -->
+  <div id="diploModal" class="overlay hidden">
+    <div class="panel" style="width: min(640px, 96vw); max-height: 94vh;">
+      <h2>외교</h2>
+      <div id="diploMyPower" class="muted small" style="margin-bottom:6px"></div>
+      <div id="diploIncoming" style="margin-bottom:10px"></div>
+      <div id="diploList" style="max-height: 56vh; overflow-y: auto;"></div>
+      <p class="muted small" style="margin-top:8px">
+        휴전은 20일간 교전·점령이 멈춥니다. 동맹은 기한이 없고 시야까지 공유하지만,
+        천하통일이 승리 조건이라 언젠가는 깨야 합니다. 협정을 깨면 신의가 떨어지고
+        전군 사기가 −8 흔들립니다.
+      </p>
+      <div class="row">
+        <button id="btnDiploClose">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+
   <div id="hud-bottom">
     <div id="hint" class="muted small">도시/유닛 클릭. 빈 곳 더블 클릭으로 이동. 두 손가락으로 확대/축소.</div>
   </div>
@@ -272,9 +304,9 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/js/client.js?v=20260515"></script>
-<script src="/js/renderer.js?v=20260515"></script>
-<script src="/js/input.js?v=20260515"></script>
-<script src="/js/ui.js?v=20260515"></script>
+<script src="/js/client.js?v=20260823"></script>
+<script src="/js/renderer.js?v=20260823"></script>
+<script src="/js/input.js?v=20260823"></script>
+<script src="/js/ui.js?v=20260823"></script>
 </body>
 </html>

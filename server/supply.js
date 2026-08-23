@@ -44,7 +44,10 @@ function interdictionMapFor(game, ownerId) {
   const friendCover = new Map();   // tileKey → max friendly strength covering here
   for (const a of game.armies) {
     if (!a.alive) continue;
-    const target = a.ownerId === ownerId ? friendCover : enemyClaim;
+    // 우방(휴전/동맹) 부대는 보급선을 끊지 않는다 — 오히려 회랑을 함께 덮는다.
+    const friendly = a.ownerId === ownerId
+      || (typeof game.isHostile === "function" && !game.isHostile(ownerId, a.ownerId));
+    const target = friendly ? friendCover : enemyClaim;
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         const k = (a.y + dy) * w + (a.x + dx);

@@ -1,6 +1,7 @@
 "use strict";
 
 const { applyOrder } = require("./game");
+const stratMod = require("./stratagem");
 
 // Per-bot memory (keyed by playerId, scoped under the game). Earlier this was per-game
 // shared, which caused all bots to step on each other's decision cadence.
@@ -50,12 +51,15 @@ function runBotAI(game, playerId) {
     mem.lastCity = game.simTime;
     decideCities(game, playerId);
   }
+  // 계략은 자체 쿨다운(45 sim sec)을 들고 있어 매 tick 호출해도 안전하다.
+  // 봇이 안 쓰면 계략은 플레이어 전용 일방 기능이 되어버린다.
+  stratMod.botStratagemTurn(game, playerId);
 }
 
 function decideArmies(game, playerId, mem) {
   const myArmies = game.armies.filter((a) => a.alive && a.ownerId === playerId);
   if (myArmies.length === 0) return;
-  const enemies = game.armies.filter((a) => a.alive && a.ownerId !== playerId);
+  const enemies = game.armies.filter((a) => a.alive && game.isHostile(playerId, a.ownerId));
   const myFaction = game.factions.find((f) => f.id === playerId);
   const enemyFaction = game.factions.find((f) => f.id !== playerId);
   if (!myFaction || !enemyFaction) return;
@@ -68,7 +72,7 @@ function decideArmies(game, playerId, mem) {
   if (fighters.length === 0) return;
   if (game.day < mem.aggressionDay) return; // hold turtle phase
 
-  const targets = game.cities.filter((c) => c.ownerId !== playerId);
+  const targets = game.cities.filter((c) => game.isHostile(playerId, c.ownerId));
   if (targets.length === 0) return;
   const myCities = game.cities.filter((c) => c.ownerId === playerId);
 

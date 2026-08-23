@@ -6,6 +6,9 @@ const { resolveBattle, tileFootprint } = require("./combat");
 const { traceSupply } = require("./supply");
 const empireMod = require("./empire");
 const policyMod = require("./policy");
+const weatherMod = require("./weather");
+const diploMod = require("./diplomacy");
+const stratMod = require("./stratagem");
 
 const SEC_PER_DAY = 60;
 
@@ -21,6 +24,8 @@ function makeArmy({ id, ownerId, x, y, strength, type, name }) {
     state: "defend", fortLevel: 0, fortBuildProgress: 0,
     target: null, path: [], moveProgress: 0,
     visionBase: 7, alive: true,
+    // 계략 재사용 대기 (sim sec). 0 = 언제든 사용 가능.
+    stratCdUntil: 0,
     lastSupplyState: { connected: true, interdicted: false, length: 0 },
     orderQueue: [],
     policy: { kind: "manual" },
@@ -271,6 +276,19 @@ function createGame({ width, height, factions, botDifficulty }) {
     botDifficulty: diff,
   };
 
+  // 날씨 / 외교 / 계략 초기화.
+  weatherMod.initWeather(game);
+  diploMod.initDiplo(game);
+  stratMod.initStratagems(game);
+
+  // 적대 판정의 단일 창구. 전투·점령·보급차단·AI 표적 선정이 전부 이걸 거친다.
+  // 중립(ownerId null) 도시는 누구에게나 적대로 남는다 — 외교 대상이 아니다.
+  game.isHostile = function (a, b) {
+    if (a === b) return false;
+    if (!a || !b) return true;
+    return !diploMod.areFriendly(game, a, b);
+  };
+
   // O(1) city-by-coordinate lookup. City positions never change, only owners —
   // callers must still check .ownerId themselves. Replaces dozens of
   // "for (const c of game.cities) if (c.x === a.x && ...)" linear scans that
@@ -303,6 +321,8 @@ function createGame({ width, height, factions, botDifficulty }) {
     stepSupply(game);
     stepCombat(game, dt);
     stepSpies(game, dt);
+    // 매복은 전투 직후에 판정한다 — 적이 막 진입한 타일에서 터져야 자연스럽다.
+    stratMod.stepAmbushes(game, dt);
     empireMod.advanceBuildQueues(game, dt);
     // Continuous income/upkeep — credits gold/food/manpower proportionally per tick so
     // the HUD ticks up smoothly instead of jumping only at day boundaries.
@@ -310,6 +330,10 @@ function createGame({ width, height, factions, botDifficulty }) {
 
     // Run daily logic once per day crossed (catches huge speed jumps).
     for (let d = 0; d < daysCrossed; d++) {
+      // 날씨가 먼저다 — 오늘의 보급 소모/식량 생산이 이 결과를 읽는다.
+      weatherMod.dailyWeatherTick(game, empireMod.seasonOf(game.day).idx,
+        (text) => pushEvent(game, null, text));
+      diploMod.dailyDiploTick(game);
       stepDailyTick(game);
       empireMod.dailyEmpireTick(game);
       empireMod.updateSiegeStatus(game);
@@ -359,10 +383,11 @@ function stepArmies(game, dt) {
     if (!arr) { arr = []; occ.set(k, arr); }
     arr.push(b);
   }
+  // 우방 부대는 길을 막지 않는다 — 휴전/동맹 중인 세력의 군대와는 스쳐 지나간다.
   const enemyOnTile = (x, y, ownerId) => {
     const arr = occ.get(okey(x, y));
     if (!arr) return null;
-    for (const b of arr) if (b.alive && b.ownerId !== ownerId) return b;
+    for (const b of arr) if (b.alive && game.isHostile(ownerId, b.ownerId)) return b;
     return null;
   };
   const occMove = (a, ox, oy) => {
@@ -394,7 +419,7 @@ function stepArmies(game, dt) {
         const arr = occ.get(okey(a.x + dx, a.y + dy));
         if (!arr) continue;
         for (const b of arr) {
-          if (!b.alive || b.ownerId === a.ownerId) continue;
+          if (!b.alive || !game.isHostile(a.ownerId, b.ownerId)) continue;
           if (b.strength > a.strength * 1.6 && (!threat || b.strength > threat.strength)) threat = b;
           if (b.strength < a.strength * 0.6 && (!prey || b.strength > prey.strength)) prey = b;
         }
@@ -484,9 +509,11 @@ function stepArmies(game, dt) {
         // crossing the map is still feasible.
         // 지력 높은 장수는 행군 효율 ↑ (병참·행군 계획). int 60 기준 ±0.2%/점.
         const genMarch = a._gen ? Math.max(0.85, 1 - (a._gen.int - 60) * 0.002) : 1.0;
-        // 겨울 행군은 느리다 (진창·눈).
+        // 겨울 행군은 느리다 (진창·눈). 오늘의 날씨가 그 위에 한 번 더 곱해진다 —
+        // 겨울(0.82)에 폭풍우(0.62)가 겹치면 행군 속도가 절반으로 떨어진다.
         const seasonMove = empireMod.seasonOf(game.day).moveMul;
-        const tilePerDay = 30 * seasonMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
+        const weatherMove = weatherMod.current(game).moveMul;
+        const tilePerDay = 30 * seasonMove * weatherMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
         const tileSec = SEC_PER_DAY / Math.max(0.001, tilePerDay);
 
         const need = (1 - a.moveProgress) * tileSec;
@@ -583,7 +610,8 @@ function stepCombat(game, dt) {
         for (const j of cell) {
           if (j <= i) continue; // each pair once
           const B = armies[j];
-          if (A.ownerId === B.ownerId) continue;
+          // 휴전/동맹 중인 세력끼리는 접촉해도 교전하지 않는다.
+          if (!game.isHostile(A.ownerId, B.ownerId)) continue;
           const d = distance(A, B);
           if (d > engagementDistance(A, B)) continue;
           pairs.push([i, j]);
@@ -744,13 +772,14 @@ function stepDailyTick(game) {
       // Winter campaigns burn supplies 30% faster (heating, spoilage, foraging fails).
       const moving = a.state === "march" || a.state === "attack" || a.state === "retreat";
       const seasonSupply = empireMod.seasonOf(game.day).supplyMul;
-      a.supplyDays -= (moving ? 1.6 : 1.0) * seasonSupply;
+      const weatherSupply = weatherMod.current(game).supplyMul;
+      a.supplyDays -= (moving ? 1.6 : 1.0) * seasonSupply * weatherSupply;
       // Siege drain: an army sitting on or adjacent to an enemy city eats extra
       // because foraging is denied (the city's hinterland is hostile to them).
       // Historically how sieges break — the besieger runs out of food before
       // the defender does. This makes "ride out the siege" a real defender play.
       const adjacentEnemyCity = game.cities.find((c) => {
-        if (!c.ownerId || c.ownerId === a.ownerId) return false;
+        if (!c.ownerId || !game.isHostile(a.ownerId, c.ownerId)) return false;
         return Math.max(Math.abs(c.x - a.x), Math.abs(c.y - a.y)) <= 1;
       });
       if (adjacentEnemyCity) a.supplyDays -= 1.2;
@@ -826,6 +855,13 @@ function applyOrder(game, playerId, order) {
     case "merge": return orderMerge(game, playerId, order);
     case "spy": return orderSpy(game, playerId, order);
     case "stance": return orderStance(game, playerId, order);
+    // 계략
+    case "stratagem": return stratMod.applyStratagem(game, playerId, order);
+    // 외교
+    case "diplo:propose": return diploMod.propose(game, playerId, order.toId, order);
+    case "diplo:respond": return diploMod.respond(game, playerId, order.proposalId, !!order.accept);
+    case "diplo:break": return diploMod.breakPact(game, playerId, order.toId);
+    case "diplo:tribute": return diploMod.tribute(game, playerId, order.toId, order);
     // Empire orders
     case "city:enqueue": return orderCityEnqueue(game, playerId, order);
     case "city:cancel": return orderCityCancel(game, playerId, order);
@@ -1141,17 +1177,21 @@ function buildView(game, playerId, includeTiles) {
 
   // Local army/city/spy vision still applies on top — gives detail in foreign territory
   // (army marching through enemy land) and slight halo around our cities.
+  // 안개·폭풍우는 이 국지 시야를 직접 깎는다 (영지 시야는 그대로 — 자기 땅은 안다).
+  const visionMul = weatherMod.current(game).visionMul;
+  // 동맹은 시야를 공유한다. 휴전만으로는 공유하지 않는다 — 동맹의 실질 보상.
+  const shareVision = (ownerId) => ownerId === playerId || diploMod.areAllied(game, playerId, ownerId);
   for (const a of game.armies) {
-    if (!a.alive || a.ownerId !== playerId) continue;
+    if (!a.alive || !shareVision(a.ownerId)) continue;
     const t = tileAt(map, a.x, a.y);
-    const r = Math.max(2, Math.round((a.visionBase || 6) * (t?.visionMod || 1)));
+    const r = Math.max(2, Math.round((a.visionBase || 6) * (t?.visionMod || 1) * visionMul));
     fillCircle(vis, w, h, a.x, a.y, r, 2);
   }
   const ownCities = [];
   for (const c of game.cities) {
-    if (c.ownerId !== playerId) continue;
-    fillCircle(vis, w, h, c.x, c.y, empireMod.cityVisionRadius(c), 2);
-    ownCities.push(c);
+    if (!c.ownerId || !shareVision(c.ownerId)) continue;
+    fillCircle(vis, w, h, c.x, c.y, Math.max(2, Math.round(empireMod.cityVisionRadius(c) * visionMul)), 2);
+    if (c.ownerId === playerId) ownCities.push(c);
   }
   for (const s of game.spies) {
     if (s.ownerId !== playerId) continue;
@@ -1299,6 +1339,11 @@ function buildView(game, playerId, includeTiles) {
     spies: game.spies.filter((s) => s.ownerId === playerId).map((s) => ({ id: s.id, x: s.x, y: s.y, ttl: s.ttl })),
     day: game.day, simTime: game.simTime, speed: game.speed, won: game.won,
     season: empireMod.seasonOf(game.day),
+    weather: weatherMod.weatherView(game),
+    diplo: diploMod.diploView(game, playerId),
+    // 매복은 건 쪽에게만 보인다 — 적에게 노출되면 함정이 아니다.
+    ambushes: stratMod.ambushView(game, playerId),
+    stratagems: stratMod.STRATAGEMS,
     youEliminated: !!game.eliminated[playerId],
     events: game.events.slice(-30),
   };
@@ -1323,6 +1368,8 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       inCombat,
       general: a.generalName || null,
       gen: a._gen || null,
+      // 계략 재사용까지 남은 일수 (0 = 즉시 사용 가능).
+      stratCd: Math.max(0, +(((a.stratCdUntil || 0) - game.simTime) / SEC_PER_DAY).toFixed(1)),
     };
   }
   // Enemy strength is shown at 100-soldier granularity normally — fine enough that

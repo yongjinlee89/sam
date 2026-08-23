@@ -310,11 +310,29 @@ document.querySelectorAll(".speed").forEach((b) => {
   };
 });
 
+// 짧은 알림. 계략·외교는 거절 사유 자체가 규칙 설명이라 그대로 노출한다.
+let _toastTimer = null;
+state.toast = function (msg, bad) {
+  const el = document.getElementById("toast");
+  if (!el || !msg) return;
+  el.textContent = msg;
+  el.classList.toggle("bad", !!bad);
+  el.classList.remove("hidden");
+  if (_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+};
+
 // sendOrder(order, optimisticFn?)
 //   optimisticFn(view) is called synchronously before the next server snapshot arrives,
 //   so UI can reflect user intent immediately (no 200ms latency).
+//   서버는 ack 로 { ok, msg } 를 돌려준다 — 거절당한 명령은 사유를 띄운다.
 state.sendOrder = function (order, optimistic) {
-  state.socket.emit("game:order", order);
+  state.socket.emit("game:order", order, (res) => {
+    if (!res) return;
+    if (res.ok === false) state.toast(res.msg || "명령이 거절되었습니다", true);
+    else if (res.msg) state.toast(res.msg);
+    if (state.updateUI) state.updateUI();
+  });
   if (typeof optimistic === "function" && state.gameView) {
     try { optimistic(state.gameView); } catch (e) { console.error(e); }
   }

@@ -254,3 +254,57 @@ button.ghost:hover { background: #1f1812; }
 }
 
 .overlay { position: absolute; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 100; }
+
+/* === 2026-08: 날씨 / 계략 / 외교 ======================================== */
+
+/* 명령 결과 알림. 계략·외교는 "왜 안 됐는지"가 곧 규칙 설명이라 실패 사유를
+   그대로 띄운다. 지도 조작을 가리지 않도록 아래쪽 가운데에 짧게 뜬다. */
+#toast {
+  position: absolute; left: 50%; bottom: 64px; transform: translateX(-50%);
+  background: rgba(26,20,16,.96);
+  border: 1px solid #3a2a1c; border-left: 3px solid #b07a3a;
+  color: #f0d999; padding: 9px 16px; border-radius: 4px;
+  font-size: 13px; z-index: 120; pointer-events: none;
+  max-width: min(420px, 88vw); text-align: center;
+  box-shadow: 0 6px 18px rgba(0,0,0,.55);
+}
+#toast.bad { border-left-color: #d94a3a; color: #ffb0a0; }
+
+/* 미처리 외교 제안 개수 뱃지. */
+.badge {
+  display: inline-block; margin-left: 5px; min-width: 16px;
+  padding: 0 4px; border-radius: 8px;
+  background: #d94a3a; color: #fff;
+  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
+}
+
+/* 계략 버튼: 사용 불가(장수 없음·대기·금 부족)면 흐리게. */
+.ord-row button[data-strat] { font-size: 11px; }
+.ord-row button[data-strat].disabled { opacity: .42; }
+
+/* 외교 화면 — 세력 한 줄에 관계/신의/국력과 행동 버튼을 담는다. */
+.diplo-row {
+  padding: 8px 10px; margin-bottom: 6px;
+  background: #0e0a08; border: 1px solid #2a1f16; border-radius: 4px;
+  border-left: 3px solid #6b5a44;
+}
+.diplo-row.war { border-left-color: #d94a3a; }
+.diplo-row.truce { border-left-color: #e9c779; }
+.diplo-row.alliance { border-left-color: #6b9c5a; }
+.diplo-row.dead { opacity: .45; }
+.diplo-row .head { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+.diplo-row .nm { font-size: 14px; font-weight: 700; color: #e9c779; }
+.diplo-row .rel { font-size: 11px; padding: 1px 7px; border-radius: 8px; background: #2a1f16; color: #c8b07a; }
+.diplo-row .rel.war { background: #3a1a14; color: #ff8866; }
+.diplo-row .rel.truce { background: #3a3016; color: #e9c779; }
+.diplo-row .rel.alliance { background: #1d3018; color: #9fd08f; }
+.diplo-row .swatch { width: 11px; height: 11px; border-radius: 2px; flex: none; }
+.diplo-row .bars { font-size: 11px; color: #9a8868; margin-bottom: 6px; }
+.diplo-row .acts { display: flex; gap: 4px; flex-wrap: wrap; }
+.diplo-row .acts button { flex: 1 1 auto; min-width: 76px; padding: 5px 6px; font-size: 11px; }
+.diplo-row .acts button.disabled { opacity: .4; pointer-events: none; }
+.diplo-prop {
+  padding: 8px 10px; margin-bottom: 6px;
+  background: #1a1410; border: 1px solid #b07a3a; border-radius: 4px;
+}
+.diplo-prop .acts { display: flex; gap: 6px; margin-top: 6px; }

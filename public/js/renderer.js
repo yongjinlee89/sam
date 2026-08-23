@@ -822,6 +822,33 @@ function draw() {
     ctx.setLineDash([]);
   }
 
+  // 매복 표식. 서버는 내가 건 매복만 내려보내므로 여기 있는 건 전부 내 것이다.
+  // 잔여 시간에 따라 점점 흐려져 "곧 풀린다"를 색으로 알 수 있게 한다.
+  for (const amb of v.ambushes || []) {
+    const s = tileToScreen(amb.x, amb.y);
+    const life = Math.max(0, Math.min(1, amb.ttl / (4 * 60)));
+    const alpha = 0.25 + life * 0.5;
+    const r = Math.max(7, z * 0.7);
+    ctx.save();
+    ctx.strokeStyle = `rgba(120,220,140,${alpha})`;
+    ctx.fillStyle = `rgba(60,140,80,${alpha * 0.28})`;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (z > 8) {
+      ctx.fillStyle = `rgba(190,255,200,${alpha + 0.2})`;
+      ctx.font = `${Math.max(9, Math.round(z * 0.55))}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("伏", s.x, s.y);
+    }
+    ctx.restore();
+  }
+
   // Armies - render based on state. Marching = column trail. Defending = disk. Build = square.
   for (const a of v.armies) {
     const r = Math.max(0.5, a.footprint);

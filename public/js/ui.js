@@ -57,6 +57,28 @@ function updateUI() {
 
   const seasonIcon = v.season ? ["🌸", "☀", "🍂", "❄"][v.season.idx] || "" : "";
   $("hudDay").textContent = `Day ${v.day} ${seasonIcon}${v.season ? v.season.name : ""}`;
+
+  // 날씨: 아이콘 + 이름 + 남은 일수. 툴팁에 실제 보정치를 적어 둔다 —
+  // "왜 갑자기 행군이 느리지?" 를 화면에서 바로 답할 수 있어야 한다.
+  if (v.weather) {
+    const wx = v.weather;
+    $("hudWeather").textContent = `${wx.icon} ${wx.name}${wx.daysLeft > 0 ? ` ${wx.daysLeft}일` : ""}`;
+    const pctOf = (m) => `${Math.round(m * 100)}%`;
+    $("hudWeather").title =
+      `${wx.name} — ${wx.desc}\n`
+      + `행군 ${pctOf(wx.moveMul)} · 시야 ${pctOf(wx.visionMul)} · `
+      + `군량소모 ${pctOf(wx.supplyMul)} · 식량생산 ${pctOf(wx.foodMul)}\n`
+      + `화공 ${pctOf(wx.fireMul)} · 매복 ${pctOf(wx.ambushMul)}`;
+  }
+
+  // 외교 제안 뱃지 — 미처리 제안이 있으면 버튼에 개수를 띄운다.
+  const badge = $("diploBadge");
+  if (badge) {
+    const n = v.diplo && v.diplo.incoming ? v.diplo.incoming.length : 0;
+    badge.textContent = String(n);
+    badge.classList.toggle("hidden", n === 0);
+  }
+  if (!$("diploModal").classList.contains("hidden")) refreshDiploModal();
   // User-facing scale: engine's 10x is shown as "1x" (the new baseline). Other
   // labels: 20→2x, 50→5x, 100→10x. Anything else falls back to engine value/10.
   const sp = v.speed;
@@ -122,6 +144,8 @@ function updateUI() {
     if (state.pendingOrder === "policy:guard") hint.textContent = "수비할 아군 도시를 클릭하세요";
     else if (state.pendingOrder === "policy:siege") hint.textContent = "공략할 도시를 클릭하세요 (적/중립)";
     else hint.textContent = "";
+
+    updateStratButtons(a, v);
   } else if (selCity) {
     orders.classList.add("hidden");
     cp.classList.remove("hidden");
@@ -135,7 +159,8 @@ function updateUI() {
 
   // Highlight pending order button
   document.querySelectorAll('#orders button').forEach((b) => {
-    b.classList.toggle("active", state.pendingOrder === b.dataset.order);
+    if (b.dataset.strat) b.classList.toggle("active", state.pendingOrder === "strat:" + b.dataset.strat);
+    else b.classList.toggle("active", state.pendingOrder === b.dataset.order);
   });
 
   // Events
@@ -834,6 +859,179 @@ function refreshArmiesModal() {
         }
       };
     });
+    list.appendChild(row);
+  }
+}
+
+// === 계략 =================================================================
+// 서버가 STRATAGEMS 정의(비용/사거리/대기일/설명)를 스냅샷에 실어 보내므로
+// 클라이언트는 값을 따로 들고 있지 않는다 — 밸런스를 서버에서만 고치면 된다.
+function stratDefs() {
+  const v = state.gameView;
+  return (v && v.stratagems) || {};
+}
+
+// 왜 못 쓰는지 문자열로 돌려준다 (null = 사용 가능). 서버 canUse 와 같은 순서로
+// 검사해 화면과 실제 판정이 어긋나지 않게 한다.
+function stratBlockReason(army, v, def) {
+  if (!army) return "부대를 선택하세요";
+  if (!army.gen) return "장수가 없는 부대는 계략을 쓸 수 없습니다";
+  if (army.strength < def.minStrength) return `병력 ${def.minStrength.toLocaleString()} 이상 필요`;
+  if (army.stratCd > 0) return `재정비 ${Math.ceil(army.stratCd)}일 남음`;
+  if (v.empire && v.empire.gold < def.gold) return `금 ${def.gold} 부족`;
+  return null;
+}
+
+function updateStratButtons(army, v) {
+  const defs = stratDefs();
+  document.querySelectorAll("#orders button[data-strat]").forEach((b) => {
+    const def = defs[b.dataset.strat];
+    if (!def) { b.classList.add("disabled"); return; }
+    const reason = stratBlockReason(army, v, def);
+    b.classList.toggle("disabled", !!reason);
+    b.title = reason
+      ? `${def.name} — ${reason}`
+      : `${def.name} (금 ${def.gold}, 사거리 ${def.range}, 대기 ${def.cooldownDays}일)
+${def.desc}`;
+  });
+
+  // 계략 줄 옆 상태 표시: 장수 지력과 대기 상태.
+  const st = $("stratState");
+  if (st) {
+    if (!army) st.textContent = "";
+    else if (!army.gen) st.textContent = "· 장수 없음";
+    else if (army.stratCd > 0) st.textContent = `· 재정비 ${Math.ceil(army.stratCd)}일`;
+    else st.textContent = `· 지력 ${army.gen.int}`;
+  }
+
+  const hint = $("stratHint");
+  if (!hint) return;
+  const pending = typeof state.pendingOrder === "string" && state.pendingOrder.startsWith("strat:")
+    ? state.pendingOrder.slice("strat:".length) : null;
+  if (!pending) { hint.textContent = ""; return; }
+  const def = defs[pending];
+  if (pending === "ambush") hint.textContent = `매복할 타일을 클릭 (숲·구릉·산·늪, ${def.range}칸 이내)`;
+  else if (pending === "raid") hint.textContent = `적 부대 또는 적 도시를 클릭 (${def.range}칸 이내)`;
+  else hint.textContent = `적 부대를 클릭 (${def.range}칸 이내)`;
+}
+
+document.querySelectorAll("#orders button[data-strat]").forEach((b) => {
+  b.onclick = () => {
+    const v = state.gameView;
+    if (!v || !state.selected || state.selected.kind !== "army") return;
+    const army = v.armies.find((a) => a.id === state.selected.id);
+    const def = stratDefs()[b.dataset.strat];
+    if (!def) return;
+    const reason = stratBlockReason(army, v, def);
+    if (reason) { state.toast(reason, true); return; }
+    const key = "strat:" + b.dataset.strat;
+    state.pendingOrder = state.pendingOrder === key ? null : key;
+    updateUI();
+  };
+});
+
+// === 외교 =================================================================
+const REL_LABEL = { war: "전쟁", truce: "휴전", alliance: "동맹" };
+
+$("btnDiplo").onclick = () => {
+  $("diploModal").classList.remove("hidden");
+  refreshDiploModal();
+};
+$("btnDiploClose").onclick = () => $("diploModal").classList.add("hidden");
+
+function refreshDiploModal() {
+  const v = state.gameView;
+  if (!v || !v.diplo) return;
+  const d = v.diplo;
+
+  const meEl = $("diploMyPower");
+  if (meEl) {
+    const strongest = d.rels.filter((r) => !r.eliminated).reduce((m, r) => Math.max(m, r.power), 0);
+    const lead = d.myPower >= strongest;
+    meEl.innerHTML = `내 국력 <b style="color:#e9c779">${d.myPower.toLocaleString()}</b>`
+      + (lead ? ' · <span style="color:#7fd07f">천하 최강</span>' : "")
+      + ' <span class="muted">(국력 = 도시 + 병력)</span>';
+  }
+
+  // 받은 제안 — 수락/거절.
+  const inc = $("diploIncoming");
+  inc.innerHTML = "";
+  for (const p of d.incoming) {
+    const div = document.createElement("div");
+    div.className = "diplo-prop";
+    const tribute = (p.gold || p.food)
+      ? ` <span class="muted">(조공 금 ${p.gold} 군량 ${p.food})</span>` : "";
+    div.innerHTML = `<div><b style="color:#e9c779">${p.fromName}</b>의 `
+      + `<b>${REL_LABEL[p.kind]}</b> 제안${tribute}</div>`
+      + `<div class="muted small">D${p.expiresDay}까지 유효</div>`
+      + `<div class="acts"><button data-acc="1">수락</button>`
+      + `<button class="ghost" data-acc="0">거절</button></div>`;
+    div.querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => {
+        state.sendOrder({ type: "diplo:respond", proposalId: p.id, accept: btn.dataset.acc === "1" });
+        refreshDiploModal();
+      };
+    });
+    inc.appendChild(div);
+  }
+
+  // 세력 목록.
+  const list = $("diploList");
+  list.innerHTML = "";
+  for (const r of d.rels) {
+    const row = document.createElement("div");
+    row.className = "diplo-row " + (r.eliminated ? "dead" : r.state);
+    const ratio = r.power / Math.max(1, d.myPower);
+    const ratioTxt = r.eliminated ? "멸망"
+      : ratio > 1.3 ? `<span style="color:#ff8866">우세 ×${ratio.toFixed(1)}</span>`
+      : ratio < 0.77 ? `<span style="color:#7fd07f">열세 ×${ratio.toFixed(1)}</span>`
+      : `대등 ×${ratio.toFixed(1)}`;
+    const until = r.state === "truce" && r.untilDay ? ` · D${r.untilDay}까지` : "";
+    const outgoing = d.outgoing.find((o) => o.toId === r.id);
+    row.innerHTML =
+      `<div class="head">`
+      + `<span class="swatch" style="background:${r.color || "#888"}"></span>`
+      + `<span class="nm">${r.name}</span>`
+      + `<span class="rel ${r.state}">${REL_LABEL[r.state] || r.state}${until}</span>`
+      + `</div>`
+      + `<div class="bars">국력 ${r.power.toLocaleString()} · ${ratioTxt} · 신의 ${r.trust}`
+      + (outgoing ? ` · <span style="color:#e9c779">${REL_LABEL[outgoing.kind]} 제안 대기 중</span>` : "")
+      + `</div>`;
+
+    const acts = document.createElement("div");
+    acts.className = "acts";
+    const dead = r.eliminated;
+    const friendly = r.state === "truce" || r.state === "alliance";
+
+    function actBtn(label, disabled, handler, ghost) {
+      const b = document.createElement("button");
+      b.textContent = label;
+      if (ghost) b.className = "ghost";
+      if (disabled || dead) b.classList.add("disabled");
+      else b.onclick = handler;
+      return b;
+    }
+
+    acts.appendChild(actBtn("휴전 제안", r.state === "truce" || !!outgoing, () => {
+      state.sendOrder({ type: "diplo:propose", toId: r.id, kind: "truce" });
+      refreshDiploModal();
+    }));
+    acts.appendChild(actBtn("동맹 제안", r.state === "alliance" || !!outgoing, () => {
+      state.sendOrder({ type: "diplo:propose", toId: r.id, kind: "alliance" });
+      refreshDiploModal();
+    }));
+    // 조공: 보유 금의 10% 를 한 번에 보낸다 (신의 상승 + 원한 완화).
+    const tributeAmt = Math.max(50, Math.floor((v.empire ? v.empire.gold : 0) * 0.1));
+    acts.appendChild(actBtn(`조공 ${tributeAmt}G`, !v.empire || v.empire.gold < tributeAmt, () => {
+      state.sendOrder({ type: "diplo:tribute", toId: r.id, gold: tributeAmt });
+      refreshDiploModal();
+    }, true));
+    acts.appendChild(actBtn("협정 파기", !friendly, () => {
+      state.sendOrder({ type: "diplo:break", toId: r.id });
+      refreshDiploModal();
+    }, true));
+
+    row.appendChild(acts);
     list.appendChild(row);
   }
 }

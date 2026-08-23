@@ -350,13 +350,16 @@ io.on("connection", (socket) => {
 
   socket.on("room:leave", () => leaveRoom(socket));
 
-  socket.on("game:order", (order) => {
+  // ack 는 선택적이다. 계략/외교처럼 "왜 안 됐는지"가 중요한 명령은 클라이언트가
+  // 콜백을 넘겨 실패 사유를 그대로 받아 화면에 띄운다.
+  socket.on("game:order", (order, ack) => {
     const roomId = socketRoom.get(socket.id);
     const room = roomId ? rooms.get(roomId) : null;
-    if (!room || !room.game) return;
+    if (!room || !room.game) { if (typeof ack === "function") ack({ ok: false, msg: "게임이 없습니다" }); return; }
     const p = room.players.find((pp) => pp.socketId === socket.id);
-    if (!p) return;
-    applyOrder(room.game, p.id, order);
+    if (!p) { if (typeof ack === "function") ack({ ok: false, msg: "참가자가 아닙니다" }); return; }
+    const res = applyOrder(room.game, p.id, order);
+    if (typeof ack === "function") ack(res || { ok: true });
   });
 
   socket.on("game:speed", ({ speed }) => {

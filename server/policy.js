@@ -48,7 +48,7 @@ function processArmyPolicies(game) {
     // committed; let the capture finish, the defender arrive, or morale break it.
     let onCapturing = false;
     for (const c of game.cities) {
-      if (c.ownerId !== a.ownerId && c.x === a.x && c.y === a.y) { onCapturing = true; break; }
+      if (game.isHostile(a.ownerId, c.ownerId) && c.x === a.x && c.y === a.y) { onCapturing = true; break; }
     }
     if (onCapturing) {
       // Still tag the timestamp so cooldown stays normal once we leave.
@@ -123,7 +123,7 @@ function doConquer(game, a, pol) {
   const emp = game.empires[a.ownerId];
   const targetId = emp && emp.conquerTargetId;
   let target = pol.primaryCityId
-    ? game.cities.find((c) => c.id === pol.primaryCityId && c.ownerId !== a.ownerId)
+    ? game.cities.find((c) => c.id === pol.primaryCityId && game.isHostile(a.ownerId, c.ownerId))
     : null;
   if (target && targetId && target.ownerId && target.ownerId !== targetId) {
     target = null; // primary belongs to a non-designated faction now — repick.
@@ -135,7 +135,7 @@ function doConquer(game, a, pol) {
 
   if (!target || stuckOnPrimary) {
     pruneAbandoned(a, game.simTime);
-    let candidates = game.cities.filter((c) => c.ownerId !== a.ownerId);
+    let candidates = game.cities.filter((c) => game.isHostile(a.ownerId, c.ownerId));
     if (candidates.length === 0) {
       // Literally no foreign cities — total victory or starting state.
       a.policy = { kind: "manual" };
@@ -317,14 +317,14 @@ function doGuard(game, a, pol) {
   const d = cheby(a, c);
 
   // Enemy near the guarded city? intercept if winnable.
-  const threats = game.armies.filter((e) => e.alive && e.ownerId !== a.ownerId)
+  const threats = game.armies.filter((e) => e.alive && game.isHostile(a.ownerId, e.ownerId))
     .map((e) => ({ e, d: cheby(e, c) }))
     .filter((k) => k.d <= 6 + tileFootprint(k.e.strength))
     .sort((x, y) => x.d - y.d);
 
   // If already adjacent to a threat, stay engaged.
   const adjacentThreat = game.armies.find((e) =>
-    e.alive && e.ownerId !== a.ownerId && cheby(e, a) <= 1
+    e.alive && game.isHostile(a.ownerId, e.ownerId) && cheby(e, a) <= 1
   );
   if (adjacentThreat) {
     if (a.state !== "attack" && a.state !== "retreat") a.state = "attack";
@@ -392,7 +392,7 @@ function doSiege(game, a, pol) {
   const d = cheby(a, c);
   // Are we already engaged with an adjacent enemy? Don't run away mid-fight.
   const adjacentEnemy = game.armies.find((e) =>
-    e.alive && e.ownerId !== a.ownerId && cheby(e, a) <= 1
+    e.alive && game.isHostile(a.ownerId, e.ownerId) && cheby(e, a) <= 1
   );
   if (adjacentEnemy) {
     if (a.state !== "attack" && a.state !== "retreat") a.state = "attack";
@@ -409,7 +409,7 @@ function doSiege(game, a, pol) {
   // force is nearby, since those are AI-driven and shouldn't suicide.
   const isConquer = a.policy?.kind === "conquer";
   if (!isConquer) {
-    const enemies = game.armies.filter((e) => e.alive && e.ownerId !== a.ownerId);
+    const enemies = game.armies.filter((e) => e.alive && game.isHostile(a.ownerId, e.ownerId));
     const close = enemies
       .map((e) => ({ e, d: cheby(e, a) }))
       .sort((x, y) => x.d - y.d)
@@ -471,7 +471,7 @@ function inPostRetreatRest(a, simTime) {
 
 // --- Hunt: seek an isolated enemy we can beat without being dogpiled by reinforcements. ---
 function doHunt(game, a) {
-  const enemies = game.armies.filter((e) => e.alive && e.ownerId !== a.ownerId);
+  const enemies = game.armies.filter((e) => e.alive && game.isHostile(a.ownerId, e.ownerId));
   if (enemies.length === 0) { a.path = []; a.state = "defend"; return; }
 
   // Score each candidate: prefer close, weak, isolated targets.
@@ -627,7 +627,7 @@ function doAuto(game, a, pol) {
   // Are we sitting on an enemy/neutral city tile right now (active capture in progress)?
   // If so, refit threshold becomes stricter — we don't bail out of a near-done siege.
   const onCity = game.cities.find((cc) => cc.x === a.x && cc.y === a.y);
-  const activeSiege = onCity && onCity.ownerId !== a.ownerId;
+  const activeSiege = onCity && game.isHostile(a.ownerId, onCity.ownerId);
 
   // Refit hysteresis. Enter when any stat is bad; exit only when ALL stats are
   // truly recovered. 2026-05: bumped exit thresholds (supply 10→12, morale 75→85,
@@ -695,12 +695,12 @@ function doAuto(game, a, pol) {
     }
   }
 
-  const enemyOwned = game.cities.filter((c) => c.ownerId && c.ownerId !== a.ownerId);
+  const enemyOwned = game.cities.filter((c) => c.ownerId && game.isHostile(a.ownerId, c.ownerId));
   const neutrals = game.cities.filter((c) => c.ownerId === null);
 
   if (posture === "aggressive") {
     const groupStrength = nearbyFriendlyStrength(game, a, 4);
-    const enemies = game.armies.filter((e) => e.alive && e.ownerId !== a.ownerId);
+    const enemies = game.armies.filter((e) => e.alive && game.isHostile(a.ownerId, e.ownerId));
     const close = enemies
       .map((e) => ({ e, d: cheby(e, a) }))
       .filter((k) => k.d <= 8 && k.e.strength < groupStrength * 0.85)

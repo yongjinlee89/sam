@@ -3,6 +3,8 @@
 // Empire = per-faction resource pool + policies.
 // City   = on-map settlement that produces resources, recruits units, builds buildings.
 
+const weatherMod = require("./weather");
+
 const SEC_PER_DAY = 60;
 
 // Building catalogue. cost[level-1] applies when starting that upgrade.
@@ -490,7 +492,7 @@ function applyFormationRole(game, army, city, role) {
     // Restrict to designated 공격 대상 세력 if set; fall back to any non-friendly.
     const emp = game.empires[army.ownerId];
     const targetId = emp && emp.conquerTargetId;
-    let targets = game.cities.filter((c) => c.ownerId !== army.ownerId);
+    let targets = game.cities.filter((c) => game.isHostile(army.ownerId, c.ownerId));
     if (targetId) {
       const restricted = targets.filter((c) => c.ownerId === targetId);
       if (restricted.length > 0) targets = restricted;
@@ -544,7 +546,7 @@ function spawnUnitFromCity(game, city, def, key) {
     const role = pickUnderfilledRole(empire, own);
     if (role === "guard") {
       const cities = game.cities.filter((cc) => cc.ownerId === city.ownerId);
-      const enemies = game.armies.filter((aa) => aa.alive && aa.ownerId !== city.ownerId);
+      const enemies = game.armies.filter((aa) => aa.alive && game.isHostile(city.ownerId, aa.ownerId));
       let target = city;
       if (cities.length && enemies.length) {
         target = cities.reduce((best, cc) => {
@@ -792,7 +794,7 @@ function stepEmpireEconomy(game, dt) {
       const happy = c.happiness ?? 70;
       const happyMul = happy < 10 ? 0.20 : happy < 25 ? 0.50 : happy < 50 ? 0.85 : 1.0;
       const p = cityProduction(c);
-      foodIn += p.food * happyMul * season.foodMul;
+      foodIn += p.food * happyMul * season.foodMul * weatherMod.current(game).foodMul;
       goldIn += p.gold * TAX_MUL[emp.taxRate] * happyMul;
       // mp coefficient 0.04 → 0.055 (+37%): combined with pop*100 (was pop*50),
       // net mp/day is ~2.7× faster than the original tuning.
@@ -1038,7 +1040,7 @@ function processCaptures(game, dt) {
       continue;
     }
     const defender = c.ownerId ? occupants.find((a) => a.ownerId === c.ownerId) : null;
-    const attacker = occupants.find((a) => a.ownerId !== c.ownerId);
+    const attacker = occupants.find((a) => game.isHostile(a.ownerId, c.ownerId));
     if (defender || !attacker) {
       // Defender present (or only neutral occupant) - reset.
       c.captureProgress = 0;
@@ -1224,7 +1226,7 @@ function capitalMilitiaTick(game) {
     let onTileEnemy = false;
     let threatened = false;
     for (const e of game.armies) {
-      if (!e.alive || e.ownerId === c.ownerId) continue;
+      if (!e.alive || !game.isHostile(c.ownerId, e.ownerId)) continue;
       if (e.x === c.x && e.y === c.y && e.strength >= 200) { onTileEnemy = true; break; }
       if (Math.max(Math.abs(e.x - c.x), Math.abs(e.y - c.y)) <= radius && e.strength >= 300) {
         threatened = true;
@@ -1269,7 +1271,7 @@ function updateSiegeStatus(game) {
     if (!c.ownerId) { c.siegeDays = 0; continue; }
     let besieged = false;
     for (const a of game.armies) {
-      if (!a.alive || a.ownerId === c.ownerId) continue;
+      if (!a.alive || !game.isHostile(c.ownerId, a.ownerId)) continue;
       const dx = Math.abs(a.x - c.x), dy = Math.abs(a.y - c.y);
       if (dx <= 1 && dy <= 1) { besieged = true; break; }
     }
