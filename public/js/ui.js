@@ -60,11 +60,12 @@ function updateUI() {
 
   // 날씨: 아이콘 + 이름 + 남은 일수. 툴팁에 실제 보정치를 적어 둔다 —
   // "왜 갑자기 행군이 느리지?" 를 화면에서 바로 답할 수 있어야 한다.
-  if (v.weather) {
+  const wxEl = $("hudWeather");
+  if (v.weather && wxEl) {
     const wx = v.weather;
-    $("hudWeather").textContent = `${wx.icon} ${wx.name}${wx.daysLeft > 0 ? ` ${wx.daysLeft}일` : ""}`;
+    wxEl.textContent = `${wx.icon} ${wx.name}${wx.daysLeft > 0 ? ` ${wx.daysLeft}일` : ""}`;
     const pctOf = (m) => `${Math.round(m * 100)}%`;
-    $("hudWeather").title =
+    wxEl.title =
       `${wx.name} — ${wx.desc}\n`
       + `행군 ${pctOf(wx.moveMul)} · 시야 ${pctOf(wx.visionMul)} · `
       + `군량소모 ${pctOf(wx.supplyMul)} · 식량생산 ${pctOf(wx.foodMul)}\n`
@@ -78,7 +79,8 @@ function updateUI() {
     badge.textContent = String(n);
     badge.classList.toggle("hidden", n === 0);
   }
-  if (!$("diploModal").classList.contains("hidden")) refreshDiploModal();
+  const diploM = $("diploModal");
+  if (diploM && !diploM.classList.contains("hidden")) refreshDiploModal();
   // User-facing scale: engine's 10x is shown as "1x" (the new baseline). Other
   // labels: 20→2x, 50→5x, 100→10x. Anything else falls back to engine value/10.
   const sp = v.speed;
@@ -933,11 +935,13 @@ document.querySelectorAll("#orders button[data-strat]").forEach((b) => {
 // === 외교 =================================================================
 const REL_LABEL = { war: "전쟁", truce: "휴전", alliance: "동맹" };
 
-$("btnDiplo").onclick = () => {
-  $("diploModal").classList.remove("hidden");
-  refreshDiploModal();
-};
-$("btnDiploClose").onclick = () => $("diploModal").classList.add("hidden");
+if ($("btnDiplo")) {
+  $("btnDiplo").onclick = () => {
+    $("diploModal").classList.remove("hidden");
+    refreshDiploModal();
+  };
+}
+if ($("btnDiploClose")) $("btnDiploClose").onclick = () => $("diploModal").classList.add("hidden");
 
 function refreshDiploModal() {
   const v = state.gameView;
@@ -955,6 +959,8 @@ function refreshDiploModal() {
 
   // 받은 제안 — 수락/거절.
   const inc = $("diploIncoming");
+  const list = $("diploList");
+  if (!inc || !list) return;
   inc.innerHTML = "";
   for (const p of d.incoming) {
     const div = document.createElement("div");
@@ -976,7 +982,6 @@ function refreshDiploModal() {
   }
 
   // 세력 목록.
-  const list = $("diploList");
   list.innerHTML = "";
   for (const r of d.rels) {
     const row = document.createElement("div");
@@ -1039,11 +1044,13 @@ function refreshDiploModal() {
 // === 음성 채팅 UI =========================================================
 // 같은 마크업을 대기실(#voiceRoom)과 게임 중 모달(#voiceGame) 두 곳에 그린다.
 // 참가자 목록은 서버가 room:state 로 내려주는 voice 상태(state.room)를 읽는다.
-$("btnVoice").onclick = () => {
-  $("voiceModal").classList.remove("hidden");
-  renderVoice();
-};
-$("btnVoiceClose").onclick = () => $("voiceModal").classList.add("hidden");
+if ($("btnVoice")) {
+  $("btnVoice").onclick = () => {
+    $("voiceModal").classList.remove("hidden");
+    renderVoice();
+  };
+}
+if ($("btnVoiceClose")) $("btnVoiceClose").onclick = () => $("voiceModal").classList.add("hidden");
 
 function voiceBoxHTML() {
   const V = state.voice;

@@ -22,7 +22,14 @@ const io = new Server(server, {
 });
 
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
-app.use(express.static(PUBLIC_DIR));
+// HTML 셸만 매번 재검증시킨다. 스크립트는 ?v= 로 버전이 붙어 있어 캐시해도
+// 안전하지만, 셸이 캐시되면 "옛 index.html + 새 JS" 조합이 만들어져 새로 추가된
+// DOM 요소를 찾지 못한 UI 코드가 통째로 죽는다.
+app.use(express.static(PUBLIC_DIR, {
+  setHeaders(res, filePath) {
+    if (filePath.endsWith(".html")) res.setHeader("Cache-Control", "no-cache");
+  },
+}));
 
 // Hosting platforms (Render, HF Spaces) poll this to decide the instance is up.
 app.get("/healthz", (_req, res) => res.status(200).send("ok"));
@@ -270,6 +277,10 @@ io.on("connection", (socket) => {
   const newBot = makeBot();
 
   socket.on("lobby:create-solo", ({ name, aiCount, difficulty }, ack) => {
+    // 이전 방을 반드시 떠난다. 남아 있으면 그 방의 tick 루프가 이 소켓으로
+    // game:state 를 계속 쏘고, 서로 다른 두 게임의 스냅샷이 5Hz 로 번갈아
+    // 도착해 화면이 깜빡이며 진행이 멈춘 것처럼 보인다.
+    leaveRoom(socket);
     const ai = Math.max(1, Math.min(MAX_AI_SOLO, (aiCount | 0) || 1));
     const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
     const roomId = "s" + Math.random().toString(36).slice(2, 8);
@@ -296,6 +307,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("lobby:create", ({ name, difficulty }, ack) => {
+    leaveRoom(socket); // 이전 방 정리 — 이유는 lobby:create-solo 주석 참고
     const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
     const roomId = "r" + Math.random().toString(36).slice(2, 8);
     const player = {
@@ -326,6 +338,9 @@ io.on("connection", (socket) => {
     if (room.players.length >= MAX_PLAYERS) return ack && ack({ error: "정원 초과" });
     const humans = room.players.filter((p) => !p.isBot).length;
     if (humans >= MAX_HUMANS) return ack && ack({ error: "사람 정원 초과 (최대 " + MAX_HUMANS + "명)" });
+    // 검증을 모두 통과한 뒤에 이전 방을 떠난다 — 참가에 실패했는데 원래 방까지
+    // 잃으면 안 된다. 이유는 lobby:create-solo 주석 참고.
+    leaveRoom(socket);
     const player = {
       id: "p" + Math.random().toString(36).slice(2, 8),
       name: (name || "지휘관").slice(0, 16),

@@ -140,6 +140,11 @@ function decodeVis(raw, total) {
 }
 
 state.socket.on("game:state", (view) => {
+  // 내 것이 아닌 스냅샷은 버린다. 이전 방의 tick 루프가 아직 살아 있으면 서로
+  // 다른 게임의 상태가 5Hz 로 번갈아 도착해 화면이 깜빡이고 진행이 멈춘 것처럼
+  // 보인다. 서버에서도 방 정리로 막지만, 클라이언트도 스스로 걸러낸다.
+  if (state.playerId && view && view.you && view.you !== state.playerId) return;
+
   // Static map: server sends palette + u8 indices once; decode into the string
   // tile-id array all the render/input code expects, then cache it.
   if (view.map && view.map.tilesIdx && view.map.palette) {
