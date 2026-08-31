@@ -51,7 +51,8 @@ t0 = Date.now();
 let view = null;
 for (let i = 0; i < 20; i++) view = game.viewFor("p1");
 const viewMs = (Date.now() - t0) / 20;
-console.log(`avg viewFor: ${viewMs.toFixed(2)}ms; vis wire=${view.vis.length} bytes (raw would be ${900 * 560})`);
+// 델타 전송 이후 viewFor 는 변화가 없으면 null 을 돌려준다.
+console.log(`avg viewFor: ${viewMs.toFixed(2)}ms; delta=${view ? "yes" : "null (변화 없음)"}${view && view.vis ? `; vis wire=${view.vis.length} bytes` : ""}`);
 
 // Long-run sanity: 30 more sim-min, check cities get captured and armies fight.
 t0 = Date.now();

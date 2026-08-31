@@ -357,11 +357,22 @@ function createGame({ width, height, factions, botDifficulty }) {
   game.setSpeed = function (s) { game.speed = s; };
 
   game._sentTilesTo = new Set();
+  // 플레이어별 "마지막으로 보낸 것" 캐시. 델타 전송의 기준점이다.
+  game._wire = new Map();
+
+  // viewFor 는 이제 전체 스냅샷이 아니라 델타를 돌려준다. 첫 호출(또는 재접속·
+  // 주기적 키프레임)에서만 full 스냅샷을 보낸다. 자세한 규칙은 diffView 주석 참고.
   game.viewFor = function (playerId) {
     const sentTiles = game._sentTilesTo.has(playerId);
     const view = buildView(game, playerId, !sentTiles);
     if (!sentTiles) game._sentTilesTo.add(playerId);
-    return view;
+    return diffView(game, playerId, view, !sentTiles);
+  };
+
+  // 재접속 시 클라이언트 캐시가 비어 있으므로 델타 기준점도 함께 버린다.
+  game.resetWireFor = function (playerId) {
+    game._wire.delete(playerId);
+    game._sentTilesTo.delete(playerId);
   };
 
   return game;
@@ -1362,7 +1373,9 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       path: a.path.slice(0, 30), target: a.target,
       footprint: tileFootprint(a.strength),
       lastSupplyState: a.lastSupplyState,
-      policy: a.policy || { kind: "manual" },
+      // 얕은 복사 — policy 객체는 정책 엔진이 제자리에서 고치기 때문에,
+      // 참조를 그대로 실으면 델타 비교가 변화를 놓친다.
+      policy: a.policy ? { ...a.policy } : { kind: "manual" },
       trail: a.trail ? a.trail.slice(0, 14) : [],
       moveProgress: +a.moveProgress.toFixed(2),
       inCombat,
@@ -1440,6 +1453,214 @@ function ensureVoronoi(game) {
     }
   }
   game._voronoiCellMap = cellMap;
+}
+
+// === 델타 전송 =============================================================
+// 스냅샷을 5Hz 로 통째로 보내면 플레이어 1명당 95~165 KB/s 가 나간다. 실측해
+// 보면 그 중 절반 이상이 cities(113개 × 145B)인데, 도시는 대부분 아무것도
+// 변하지 않는다. 그래서 "지난번에 보낸 것"을 플레이어별로 기억해 두고 바뀐
+// 것만 보낸다. 클라이언트는 받은 조각을 캐시에 병합한다.
+//
+// 규칙:
+//   - 항상 보냄: 스칼라(day/simTime/…), vis, empire  — 매 틱 변한다
+//   - 바뀔 때만: factions, supplyNodes, spies, diplo, weather, season, ambushes
+//   - 개체 단위 델타: armies(필드 단위), cities(필드 단위), supplyLines
+//   - events: 아직 안 보낸 것만 (게다가 남의 세력 전령은 애초에 빼고 보낸다)
+//   - KEYFRAME_MS(실시간)마다 full 재동기화 — 클라이언트의 낙관적 업데이트가
+//     서버와 어긋난 채로 굳는 것을 막는 안전장치. sim 시간으로 재면 게임 속도에
+//     비례해 키프레임이 잦아져 델타의 이득이 사라진다 (실측: 10x 에서 전체
+//     트래픽의 54%가 키프레임의 도시 목록이었다).
+const KEYFRAME_MS = 60 * 1000;
+
+// 항상 실어 보내는 값들. 전부 스칼라라 크기가 무시할 수준이다.
+const ALWAYS_KEYS = ["you", "day", "simTime", "speed", "won", "youEliminated"];
+// 통째로 비교해서 바뀌었을 때만 보내는 섹션.
+const SECTION_KEYS = ["factions", "supplyNodes", "spies", "diplo", "weather", "season", "ambushes"];
+
+// 구조 비교. 참조가 같거나 내용이 같으면 true. 새로 만든 객체를 비교하므로
+// 할당 없이 재귀 비교하는 편이 JSON.stringify 보다 싸다.
+function sameVal(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  if (typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameVal(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  for (const k of ka) if (!sameVal(a[k], b[k])) return false;
+  return true;
+}
+
+// 개체 하나의 변경 필드만 뽑아낸다. 처음 보는 개체면 통째로.
+function entityDelta(cache, id, obj, idKey) {
+  const prev = cache.get(id);
+  cache.set(id, obj);
+  if (!prev) return obj;
+  let out = null;
+  for (const k of Object.keys(obj)) {
+    if (sameVal(obj[k], prev[k])) continue;
+    if (!out) { out = {}; out[idKey] = id; }
+    out[k] = obj[k];
+  }
+  return out;
+}
+
+// 전령에 순번을 매긴다. game.events 는 150개로 잘리므로 인덱스로는 추적이 안 되고,
+// 각 이벤트가 자기 순번을 들고 있어야 "어디까지 보냈는지"를 기억할 수 있다.
+function stampEvents(game) {
+  if (game._evtSeq == null) game._evtSeq = 0;
+  for (const e of game.events) if (e.seq === undefined) e.seq = ++game._evtSeq;
+}
+
+// vis 는 RLE Buffer 다. 구조 비교(sameVal)로는 인덱스를 다 훑게 되므로 memcmp 를 쓴다.
+function buffersEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (Buffer.isBuffer(a) && Buffer.isBuffer(b)) return a.equals(b);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function newWireCache(simTime) {
+  return {
+    keyT: simTime,
+    sections: {},                 // 섹션명 → 마지막으로 보낸 값
+    vis: null,
+    armies: new Map(),
+    cities: new Map(),
+    lines: new Map(),
+    scalars: {},
+    evtSeq: 0,
+  };
+}
+
+function diffView(game, playerId, view, isFirst) {
+  stampEvents(game);
+  let w = game._wire.get(playerId);
+  const nowMs = Date.now();
+  const keyframe = isFirst || !w || (nowMs - w.keyT) >= KEYFRAME_MS;
+  if (keyframe) {
+    w = newWireCache(nowMs);
+    game._wire.set(playerId, w);
+  }
+
+  const out = {};
+  let changed = false;
+
+  // 스칼라: 값이 바뀐 것만. day/simTime 은 사실상 매번 바뀐다.
+  for (const k of ALWAYS_KEYS) {
+    if (keyframe || w.scalars[k] !== view[k]) {
+      out[k] = view[k];
+      w.scalars[k] = view[k];
+      if (!keyframe && k !== "simTime") changed = true;
+    }
+  }
+  // you 는 클라이언트가 스냅샷 필터에 쓰므로 항상 실어 보낸다 (4~10 바이트).
+  out.you = view.you;
+
+  if (keyframe) {
+    // full: 클라이언트 캐시를 통째로 교체한다. 지도 타일은 최초 1회만 포함된다.
+    Object.assign(out, view);
+    out.full = true;
+    for (const k of SECTION_KEYS) w.sections[k] = view[k];
+    w.sections.stratagems = view.stratagems;
+    w.sections.empire = view.empire;
+    w.vis = view.vis;
+    for (const a of view.armies) w.armies.set(a.id, a);
+    for (const c of view.cities) w.cities.set(c.id, c);
+    for (const l of view.supplyLines) w.lines.set(l.armyId, l);
+    const evts = view.events.filter((e) => !e.ownerId || e.ownerId === playerId);
+    out.events = evts.slice(-30);
+    w.evtSeq = game._evtSeq;
+    return out;
+  }
+
+  // 시야 마스크: RLE 버퍼라 memcmp 한 번이면 비교가 끝난다. 부대가 안 움직이면
+  // 바뀌지 않으므로, 일시정지 중에는 이것만으로도 전송량이 0이 된다.
+  if (!buffersEqual(view.vis, w.vis)) {
+    out.vis = view.vis;
+    w.vis = view.vis;
+    changed = true;
+  }
+  // 국고: 금/식량이 틱마다 1씩 오르므로 객체 비교로는 사실상 매번 재전송된다
+  // (실측 62%). 필드 단위로 쪼개 바뀐 필드만 보낸다 — gold 하나 바뀌면 720B
+  // 대신 {empire:{gold:x}} 십수 바이트만 나간다. 클라이언트는 Object.assign 병합.
+  if (view.empire) {
+    const prev = w.sections.empire;
+    if (!prev) {
+      out.empire = view.empire;
+      changed = true;
+    } else {
+      let d = null;
+      for (const k of Object.keys(view.empire)) {
+        if (sameVal(view.empire[k], prev[k])) continue;
+        if (!d) d = {};
+        d[k] = view.empire[k];
+      }
+      if (d) { out.empire = d; changed = true; }
+    }
+    w.sections.empire = view.empire;
+  }
+  // map 은 첫 스냅샷에서만 타일이 실린다. 델타에 {width,height} 를 매번 넣으면
+  // 클라이언트가 타일 배열(50만 칸)을 매번 다시 만들어 CPU 를 태운다.
+
+  // 바뀐 섹션만.
+  for (const k of SECTION_KEYS) {
+    if (!sameVal(view[k], w.sections[k])) {
+      out[k] = view[k];
+      w.sections[k] = view[k];
+      changed = true;
+    }
+  }
+
+  // 부대: 필드 단위 델타 + 사라진 부대 목록.
+  const armyDeltas = [];
+  const seen = new Set();
+  for (const a of view.armies) {
+    seen.add(a.id);
+    const d = entityDelta(w.armies, a.id, a, "id");
+    if (d) armyDeltas.push(d);
+  }
+  const gone = [];
+  for (const id of w.armies.keys()) if (!seen.has(id)) gone.push(id);
+  for (const id of gone) { w.armies.delete(id); w.lines.delete(id); }
+  if (armyDeltas.length) { out.armies = armyDeltas; changed = true; }
+  if (gone.length) { out.armiesGone = gone; changed = true; }
+
+  // 도시: 대부분 아무것도 안 바뀐다 — 여기가 가장 크게 절약되는 지점.
+  const cityDeltas = [];
+  for (const c of view.cities) {
+    const d = entityDelta(w.cities, c.id, c, "id");
+    if (d) cityDeltas.push(d);
+  }
+  if (cityDeltas.length) { out.cities = cityDeltas; changed = true; }
+
+  // 보급선: 경로는 하루 한 번만 다시 계산되므로 거의 안 바뀐다.
+  const lineDeltas = [];
+  for (const l of view.supplyLines) {
+    const d = entityDelta(w.lines, l.armyId, l, "armyId");
+    if (d) lineDeltas.push(d);
+  }
+  if (lineDeltas.length) { out.supplyLines = lineDeltas; changed = true; }
+
+  // 전령: 아직 안 보낸 것만, 그리고 내 것만.
+  const newEvents = [];
+  for (const e of view.events) {
+    if (e.seq <= w.evtSeq) continue;
+    if (e.ownerId && e.ownerId !== playerId) continue;
+    newEvents.push(e);
+  }
+  w.evtSeq = game._evtSeq;
+  if (newEvents.length) { out.events = newEvents.slice(-40); changed = true; }
+
+  // 아무것도 안 바뀌었으면 아예 보내지 않는다 (일시정지 중에는 트래픽 0).
+  if (!changed) return null;
+  return out;
 }
 
 module.exports = { createGame, applyOrder };

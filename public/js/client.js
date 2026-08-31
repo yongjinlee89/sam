@@ -110,6 +110,7 @@ state.socket.on("room:state", (room) => {
 
 state.socket.on("game:start", () => {
   state.cachedTiles = null;
+  state.gameView = null;   // 델타 병합 기준점 초기화 — 새 게임의 full 을 기다린다
   state.cameraInitialized = false;
   state.selected = null;
   state.pendingOrder = null;
@@ -139,15 +140,61 @@ function decodeVis(raw, total) {
   return out;
 }
 
-state.socket.on("game:state", (view) => {
+// === 델타 스냅샷 병합 =====================================================
+// 서버는 바뀐 것만 보낸다 (server/game.js diffView 주석 참고). 여기서 캐시된
+// 뷰에 병합해, 렌더러/UI 는 예전처럼 "전체 스냅샷" 하나만 보면 되게 만든다.
+function mergeById(arr, deltas, key) {
+  const idx = new Map();
+  for (const x of arr) idx.set(x[key], x);
+  for (const d of deltas) {
+    const cur = idx.get(d[key]);
+    if (cur) Object.assign(cur, d);
+    else { arr.push(d); idx.set(d[key], d); }
+  }
+}
+
+function mergeSnapshot(msg) {
+  if (msg.full || !state.gameView) {
+    // 기준점이 없는데 델타만 왔다 — full 이 올 때까지 버린다 (재접속 직후 한두 개).
+    if (!msg.full) return null;
+    state.gameView = msg;
+    return msg;
+  }
+  const v = state.gameView;
+  for (const k of Object.keys(msg)) {
+    if (k === "full") continue;
+    if (k === "armies") { mergeById(v.armies, msg.armies, "id"); continue; }
+    if (k === "cities") { mergeById(v.cities, msg.cities, "id"); continue; }
+    if (k === "supplyLines") { mergeById(v.supplyLines, msg.supplyLines, "armyId"); continue; }
+    if (k === "armiesGone") {
+      const gone = new Set(msg.armiesGone);
+      v.armies = v.armies.filter((a) => !gone.has(a.id));
+      if (v.supplyLines) v.supplyLines = v.supplyLines.filter((l) => !gone.has(l.armyId));
+      continue;
+    }
+    if (k === "events") { v.events = (v.events || []).concat(msg.events).slice(-60); continue; }
+    // empire 는 필드 단위 델타 — 통째로 덮으면 안 온 필드(장수 명단 등)가 사라진다.
+    if (k === "empire" && v.empire && msg.empire) { Object.assign(v.empire, msg.empire); continue; }
+    // map 은 키프레임에서 {width,height} 만 오므로 통째로 덮으면 타일을 잃는다.
+    if (k === "map") { v.map = Object.assign(v.map || {}, msg.map); continue; }
+    v[k] = msg[k];
+  }
+  return v;
+}
+
+state.socket.on("game:state", (msg) => {
   // 내 것이 아닌 스냅샷은 버린다. 이전 방의 tick 루프가 아직 살아 있으면 서로
   // 다른 게임의 상태가 5Hz 로 번갈아 도착해 화면이 깜빡이고 진행이 멈춘 것처럼
   // 보인다. 서버에서도 방 정리로 막지만, 클라이언트도 스스로 걸러낸다.
-  if (state.playerId && view && view.you && view.you !== state.playerId) return;
+  if (state.playerId && msg && msg.you && msg.you !== state.playerId) return;
+  const view = mergeSnapshot(msg);
+  if (!view) return;
 
   // Static map: server sends palette + u8 indices once; decode into the string
   // tile-id array all the render/input code expects, then cache it.
-  if (view.map && view.map.tilesIdx && view.map.palette) {
+  // 이번 메시지에 타일이 실려 왔을 때만 디코드한다. 병합된 view 를 조건으로 쓰면
+  // 캐시에 남은 tilesIdx 때문에 매 스냅샷마다 50만 칸 배열을 다시 만들게 된다.
+  if (msg.map && msg.map.tilesIdx && msg.map.palette) {
     const idxRaw = view.map.tilesIdx;
     const idx = idxRaw instanceof Uint8Array ? idxRaw
       : new Uint8Array(idxRaw instanceof ArrayBuffer ? idxRaw : idxRaw.buffer || idxRaw);
@@ -168,8 +215,10 @@ state.socket.on("game:state", (view) => {
     view.map.height = state.cachedMapH;
   }
   // Fog buffer arrives RLE-compressed — decode to flat Uint8Array.
-  if (view.vis && view.map) {
-    view.vis = decodeVis(view.vis, view.map.width * view.map.height);
+  // 이미 디코드된 Uint8Array 를 다시 디코드하지 않도록, 이번 메시지에 실려 온
+  // 경우에만 처리한다.
+  if (msg.vis && view.map) {
+    view.vis = decodeVis(msg.vis, view.map.width * view.map.height);
   }
   state.gameView = view;
   state.you = view.you;
@@ -302,6 +351,9 @@ document.getElementById("btnStartGame").onclick = () => {
   state.socket.emit("room:start");
 };
 document.getElementById("btnBackToLobby").onclick = () => {
+  // 음성 정리 — 이걸 빼먹으면 로비로 나간 뒤에도 마이크가 켜진 채 P2P 오디오가
+  // 계속 흘러나간다 (서버 트래픽은 아니지만 사용자 회선 트래픽 + 프라이버시 문제).
+  if (state.voice && state.voice.active) state.voice.leave();
   state.socket.emit("room:leave");
   document.getElementById("winOverlay").classList.add("hidden");
   state.gameView = null;

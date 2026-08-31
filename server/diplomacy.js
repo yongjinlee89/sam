@@ -387,11 +387,13 @@ function diploView(game, playerId) {
       state: rel.state, untilDay: rel.untilDay || 0,
       trust: Math.round(rel.trust),
       eliminated: !!game.eliminated[f.id],
-      power: Math.round(powerOf(game, f.id)),
+      // 50 단위 양자화 — 국력은 병력 소모로 매 틱 미세하게 변해서, 그대로 보내면
+      // 델타 전송이 diplo 섹션을 사실상 매 스냅샷 재전송하게 된다.
+      power: Math.round(powerOf(game, f.id) / 50) * 50,
     });
   }
   return {
-    myPower: Math.round(powerOf(game, playerId)),
+    myPower: Math.round(powerOf(game, playerId) / 50) * 50,
     rels,
     incoming: game.diplo.proposals
       .filter((p) => p.toId === playerId)

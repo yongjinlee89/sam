@@ -19,6 +19,10 @@ const io = new Server(server, {
   // socket — the player keeps their slot and resumes seamlessly.
   pingInterval: 15000,
   pingTimeout: 60000,
+  // permessage-deflate. 기본은 꺼져 있는데, 최초 접속 스냅샷(지도 타일 ~1MB)과
+  // 키프레임(도시 목록)이 반복 문자열 투성이라 압축이 특히 잘 듣는다.
+  // threshold 1KB — 일반 델타(수백 B)는 압축 오버헤드를 건너뛴다.
+  perMessageDeflate: { threshold: 1024 },
 });
 
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
@@ -243,7 +247,25 @@ function startGame(room) {
         if (!p.socketId) continue;
         const sock = io.sockets.sockets.get(p.socketId);
         if (!sock) continue;
-        sock.emit("game:state", room.game.viewFor(p.id));
+        // viewFor 는 델타를 돌려주고, 바뀐 게 없으면 null 이다 — 일시정지 중이거나
+        // 아무 일도 없는 틱에서는 아예 보내지 않는다.
+        const delta = room.game.viewFor(p.id);
+        if (delta) sock.emit("game:state", delta);
+      }
+    }
+
+    // 승부가 났으면 마지막 스냅샷만 남기고 루프를 멈춘다. 이걸 안 하면 종료된
+    // 게임이 방이 사라질 때까지(사람이 나갈 때까지) 계속 스냅샷을 뿌린다.
+    if (room.game.won && room.tickHandle) {
+      clearInterval(room.tickHandle);
+      room.tickHandle = null;
+      for (const p of room.players) {
+        if (!p.socketId) continue;
+        const sock = io.sockets.sockets.get(p.socketId);
+        if (!sock) continue;
+        room.game.resetWireFor(p.id);
+        const finalView = room.game.viewFor(p.id);
+        if (finalView) sock.emit("game:state", finalView);
       }
     }
   }, TICK_MS);
@@ -456,7 +478,9 @@ io.on("connection", (socket) => {
     io.to(roomId).emit("room:state", roomPublic(room));
     if (room.game) {
       // Force re-send of static map tiles since the client cache was reset on game:start.
-      if (room.game._sentTilesTo) room.game._sentTilesTo.delete(player.id);
+      // 델타 기준점도 함께 버린다 — 클라이언트 캐시가 비었는데 델타만 보내면
+      // 영원히 빈 화면이 된다.
+      room.game.resetWireFor(player.id);
       socket.emit("game:start", { roomId });
       socket.emit("game:state", room.game.viewFor(player.id));
     }
@@ -505,6 +529,15 @@ io.on("connection", (socket) => {
     if (!sock) return;
     sock.emit("voice:signal", { from: ctx.player.id, data });
   });
+
+  // 종료 경로 검증용 훅. SAM_DEBUG=1 로 띄웠을 때만 존재한다 — 게임을 즉시
+  // 승리 상태로 만들어 "승부 후 브로드캐스트가 멈추는가"를 실측할 수 있다.
+  if (process.env.SAM_DEBUG) {
+    socket.on("debug:win", () => {
+      const ctx = contextOf(socket);
+      if (ctx && ctx.room.game) ctx.room.game.won = ctx.player.id;
+    });
+  }
 
   socket.on("disconnect", () => {
     const ctx = contextOf(socket);
