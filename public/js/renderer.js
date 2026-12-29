@@ -5,19 +5,22 @@ const state = window.SAM;
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 
+// === 수묵 고지도 팔레트 ====================================================
+// 지도를 "게임 타일맵"이 아니라 "한지에 먹과 담채로 그린 군용 고지도"로 그린다.
+// 바탕은 전부 종이 톤이고, 지형은 채도가 아니라 먹의 농담과 붓질로 구분한다.
+// 세력 색(부대·성 깃발)만 진짜 채색으로 남겨 고지도 위 군세 표식처럼 도드라진다.
 const TERRAIN_RGB = {
-  plain:    [198, 170, 110],
-  road:     [165, 138, 90],
-  forest:   [54, 92, 50],
-  hill:     [156, 122, 74],
-  mountain: [110, 95, 78],
-  river:    [54, 110, 162],
-  marsh:    [82, 100, 68],
-  city:     [142, 138, 130],
-  // Impassable variants — visually distinct (darker mountain, deeper blue) so the
-  // player can read which tiles armies cannot enter.
-  peak:       [58, 50, 42],
-  deep_river: [31, 74, 114],
+  plain:    [217, 201, 164],
+  road:     [199, 179, 144],
+  forest:   [170, 176, 146],
+  hill:     [204, 188, 152],
+  mountain: [188, 176, 152],
+  river:    [163, 180, 184],
+  marsh:    [186, 188, 158],
+  city:     [206, 194, 168],
+  // 통행 불가 지형은 먹을 더 올린다 — 어두울수록 "못 간다".
+  peak:       [152, 144, 126],
+  deep_river: [132, 154, 164],
 };
 
 // Default zoom 10 (was 7): the crowd dots, castle detail, general flags and
@@ -87,6 +90,62 @@ function tileHash(x, y, salt) {
 }
 function clampByte(v) { return v < 0 ? 0 : v > 255 ? 255 : v | 0; }
 
+// 저주파 밸류 노이즈 (-0.5~0.5). 타일별 지글거림(tileHash)과 달리 수십 타일
+// 단위로 천천히 변하는 지역 색조를 만든다 — 들판이 한 가지 색 벽지처럼 보이지
+// 않게 하는 핵심. bilinear + smoothstep 보간이라 블록 경계가 보이지 않는다.
+function macroNoise(x, y, scale, salt) {
+  const gx = Math.floor(x / scale), gy = Math.floor(y / scale);
+  let fx = x / scale - gx, fy = y / scale - gy;
+  fx = fx * fx * (3 - 2 * fx);
+  fy = fy * fy * (3 - 2 * fy);
+  const a = tileHash(gx, gy, salt), b = tileHash(gx + 1, gy, salt);
+  const c = tileHash(gx, gy + 1, salt), d = tileHash(gx + 1, gy + 1, salt);
+  const top = a + (b - a) * fx;
+  const bot = c + (d - c) * fx;
+  return top + (bot - top) * fy - 0.5;
+}
+
+// 타일의 최종 배경색: 기본색 + 지역 색조(한난 교차) + 고도 음영 + 타일 노이즈.
+const WATER_IDS = { river: 1, deep_river: 1 };
+// 북서쪽에서 빛이 온다고 치고, 높은 지형의 남동쪽을 어둡게/북서면을 밝게 하는
+// 가짜 hillshade. 평면 색칠이던 지도가 한 번에 "지형"으로 읽히는 가장 싼 트릭.
+const ELEV = { peak: 3.2, mountain: 2.2, hill: 1.0, forest: 0.45, city: 0.3 };
+function elevAt(tiles, w, x, y) {
+  if (x < 0 || y < 0) return 0;
+  return ELEV[tiles[y * w + x]] || 0;
+}
+function tileBaseRGB(tiles, w, x, y) {
+  const tid = tiles[y * w + x];
+  const base = TERRAIN_RGB[tid] || [60, 60, 60];
+  const isWater = !!WATER_IDS[tid];
+  const jitter = (tileHash(x, y, 7) - 0.5) * (isWater ? 6 : 12);
+  // 지역 색조: m1 은 명암(습윤/건조), m2 는 한난(초지↔마른 들판).
+  const m1 = macroNoise(x, y, 26, 5) * (isWater ? 6 : 15);
+  const m2 = macroNoise(x, y, 41, 9) * (isWater ? 0 : 11);
+  // 고도 음영: 북/서가 더 높으면 그늘, 내가 더 높으면 양지.
+  let shade = 0;
+  if (!isWater) {
+    const e = ELEV[tid] || 0;
+    const eN = elevAt(tiles, w, x, y - 1), eW = elevAt(tiles, w, x - 1, y);
+    shade = (Math.max(0, eN - e) + Math.max(0, eW - e)) * -10
+          + (Math.max(0, e - eN) + Math.max(0, e - eW)) * 5;
+  }
+  let r = base[0] + jitter + m1 + m2 + shade;
+  let g = base[1] + jitter + m1 + m2 * 0.35 + shade;
+  let b = base[2] + jitter + m1 - m2 * 0.7 + shade;
+  // 들판 풀밭 패치: 황토 벌판 곳곳에 초지가 섞여야 "대륙"처럼 보인다.
+  // 완만한 경계(k 램프)라 패치 가장자리가 자연스럽게 번진다.
+  if (tid === "plain") {
+    const m3 = macroNoise(x, y, 14, 13);
+    if (m3 > 0.03) {
+      // 초지는 담채(엷은 녹갈색 washes)로 — 종이 위 수채 느낌을 유지한다.
+      const k = Math.min(1, (m3 - 0.03) * 4.5);
+      r -= 24 * k; g -= 5 * k; b -= 18 * k;
+    }
+  }
+  return [clampByte(r), clampByte(g), clampByte(b)];
+}
+
 // --- Base canvas (2px/tile, whole map) — cheap, always available ---
 function ensureBaseCanvas(view) {
   const m = view.map;
@@ -100,9 +159,8 @@ function ensureBaseCanvas(view) {
   const img = tx.createImageData(w * s, h * s);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      const base = TERRAIN_RGB[m.tiles[y * w + x]] || [60, 60, 60];
-      const v = (tileHash(x, y, 7) - 0.5) * 10;
-      const r = clampByte(base[0] + v), g = clampByte(base[1] + v), b = clampByte(base[2] + v);
+      // 상세 청크와 같은 지역 색조 노이즈를 쓴다 — 줌 전환 때 색이 튀지 않는다.
+      const [r, g, b] = tileBaseRGB(m.tiles, w, x, y);
       for (let sy = 0; sy < s; sy++) {
         let p = ((y * s + sy) * w * s + x * s) * 4;
         for (let sx = 0; sx < s; sx++) {
@@ -133,12 +191,60 @@ function buildChunk(map, cxi, cyi) {
     for (let x = 0; x < tw; x++) {
       const mx = x0 + x, my = y0 + y;
       const tid = map.tiles[my * w + mx];
-      const base = TERRAIN_RGB[tid] || [60, 60, 60];
-      const v = (tileHash(mx, my, 7) - 0.5) * 12;
-      tx.fillStyle = `rgb(${clampByte(base[0] + v)},${clampByte(base[1] + v)},${clampByte(base[2] + v)})`;
+      const [r, g, b] = tileBaseRGB(map.tiles, w, mx, my);
+      if (WATER_IDS[tid]) {
+        // 물: 위가 밝고 아래가 깊은 세로 그라디언트 — 평면 단색보다 훨씬 물같다.
+        const grad = tx.createLinearGradient(0, y * z, 0, (y + 1) * z);
+        grad.addColorStop(0, `rgb(${clampByte(r + 9)},${clampByte(g + 10)},${clampByte(b + 11)})`);
+        grad.addColorStop(1, `rgb(${clampByte(r - 8)},${clampByte(g - 7)},${clampByte(b - 5)})`);
+        tx.fillStyle = grad;
+      } else {
+        tx.fillStyle = `rgb(${r},${g},${b})`;
+      }
       tx.fillRect(x * z, y * z, z + 0.5, z + 0.5);
     }
   }
+
+  // 지형 경계 블렌딩: 다른 지형과 접한 변에 이웃 색을 반투명 띠로 번지게 해
+  // "타일 모자이크" 느낌을 지운다. 물-육지 경계에는 물가 포말선을 한 줄 더.
+  const tidAt = (x, y) => (x >= 0 && y >= 0 && x < w && y < h) ? map.tiles[y * w + x] : null;
+  const band = Math.max(2, z * 0.26);
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) {
+      const mx = x0 + x, my = y0 + y;
+      const tid = map.tiles[my * w + mx];
+      const sx = x * z, sy = y * z;
+      for (const [ddx, ddy] of [[0, -1], [0, 1], [-1, 0], [1, 0]]) {
+        const nid = tidAt(mx + ddx, my + ddy);
+        if (!nid || nid === tid) continue;
+        // 도로는 자체 연결 아트가 있으니 번지게 하면 지저분해진다.
+        if (tid === "road" || nid === "road") continue;
+        const waterEdge = !!WATER_IDS[nid] !== !!WATER_IDS[tid];
+        if (waterEdge && !WATER_IDS[tid]) {
+          // 육지 쪽 물가: 젖은 모래 띠 + 흰 포말 라인.
+          tx.fillStyle = "rgba(120,110,80,0.35)";
+          if (ddy === -1) tx.fillRect(sx, sy, z, band);
+          else if (ddy === 1) tx.fillRect(sx, sy + z - band, z, band);
+          else if (ddx === -1) tx.fillRect(sx, sy, band, z);
+          else tx.fillRect(sx + z - band, sy, band, z);
+          tx.fillStyle = "rgba(225,235,240,0.35)";
+          const fl = Math.max(1, z * 0.08);
+          if (ddy === -1) tx.fillRect(sx, sy, z, fl);
+          else if (ddy === 1) tx.fillRect(sx, sy + z - fl, z, fl);
+          else if (ddx === -1) tx.fillRect(sx, sy, fl, z);
+          else tx.fillRect(sx + z - fl, sy, fl, z);
+        } else if (!waterEdge) {
+          const nb = TERRAIN_RGB[nid] || [60, 60, 60];
+          tx.fillStyle = `rgba(${nb[0]},${nb[1]},${nb[2]},0.22)`;
+          if (ddy === -1) tx.fillRect(sx, sy, z, band);
+          else if (ddy === 1) tx.fillRect(sx, sy + z - band, z, band);
+          else if (ddx === -1) tx.fillRect(sx, sy, band, z);
+          else tx.fillRect(sx + z - band, sy, band, z);
+        }
+      }
+    }
+  }
+
   for (let y = 0; y < th; y++) {
     for (let x = 0; x < tw; x++) {
       const mx = x0 + x, my = y0 + y;
@@ -146,11 +252,11 @@ function buildChunk(map, cxi, cyi) {
       const sx = x * z, sy = y * z;
       switch (tid) {
         case "forest":   drawForest(tx, sx, sy, z, mx, my); break;
-        case "mountain": drawMountain(tx, sx, sy, z, mx, my); break;
-        case "peak":     drawMountain(tx, sx, sy, z, mx, my); break;
+        case "mountain": drawMountain(tx, sx, sy, z, mx, my, false); break;
+        case "peak":     drawMountain(tx, sx, sy, z, mx, my, true); break;
         case "hill":     drawHill(tx, sx, sy, z, mx, my); break;
-        case "river":    drawRiver(tx, sx, sy, z, mx, my); break;
-        case "deep_river": drawRiver(tx, sx, sy, z, mx, my); break;
+        case "river":    drawRiver(tx, sx, sy, z, mx, my, map); break;
+        case "deep_river": drawRiver(tx, sx, sy, z, mx, my, map); break;
         case "marsh":    drawMarsh(tx, sx, sy, z, mx, my); break;
         case "road":     drawRoad(tx, sx, sy, z, mx, my, map); break;
         case "city":     drawCity(tx, sx, sy, z, mx, my); break;
@@ -171,131 +277,224 @@ function evictChunks() {
 // --- Terrain art ---
 
 function drawForest(tx, sx, sy, z, mx, my) {
+  // 수묵 송림: 먹 줄기 + 층층이 갓을 쌓은 소나무. 짙은 먹/옅은 먹 두 농담을
+  // 섞어 군집이 "붓으로 찍은 숲"으로 읽히게 한다.
   const num = 2 + Math.floor(tileHash(mx, my, 13) * 3);
   for (let i = 0; i < num; i++) {
-    const px = sx + z * (0.18 + tileHash(mx * 9 + i, my * 7, 21) * 0.64);
-    const py = sy + z * (0.18 + tileHash(mx * 11 + i, my * 5, 23) * 0.64);
-    const r = z * (0.13 + tileHash(mx * 3 + i, my * 4, 25) * 0.07);
-    // Shadow
-    tx.fillStyle = "rgba(15,30,18,0.55)";
+    const px = sx + z * (0.14 + tileHash(mx * 9 + i, my * 7, 21) * 0.72);
+    const py = sy + z * (0.10 + tileHash(mx * 11 + i, my * 5, 23) * 0.62);
+    const ts = z * (0.26 + tileHash(mx * 3 + i, my * 4, 25) * 0.14);
+    const dark = tileHash(mx * 13 + i, my * 17, 27) < 0.5;
+    // 줄기 — 살짝 휜 붓선
+    tx.strokeStyle = "rgba(58,46,34,0.85)";
+    tx.lineWidth = Math.max(1, z * 0.05);
     tx.beginPath();
-    tx.arc(px + r * 0.25, py + r * 0.35, r * 1.0, 0, Math.PI * 2);
-    tx.fill();
-    // Canopy
-    tx.fillStyle = "#2d5a2a";
+    tx.moveTo(px + ts * 0.06, py + ts * 1.0);
+    tx.quadraticCurveTo(px + ts * 0.14, py + ts * 0.5, px, py + ts * 0.1);
+    tx.stroke();
+    // 수관 — 3단 갓 (위로 갈수록 좁게)
+    tx.fillStyle = dark ? "rgba(52,66,50,0.92)" : "rgba(86,104,74,0.85)";
+    for (let L = 0; L < 3; L++) {
+      const ly = py + ts * (0.10 + L * 0.26);
+      const lw2 = ts * (0.26 + L * 0.20);
+      tx.beginPath();
+      tx.ellipse(px, ly, lw2, ts * 0.15, 0, 0, Math.PI * 2);
+      tx.fill();
+    }
+    // 옅은 종이빛 하이라이트
+    tx.fillStyle = "rgba(236,228,204,0.16)";
     tx.beginPath();
-    tx.arc(px, py, r, 0, Math.PI * 2);
-    tx.fill();
-    // Highlight
-    tx.fillStyle = "rgba(120,170,90,0.55)";
-    tx.beginPath();
-    tx.arc(px - r * 0.3, py - r * 0.35, r * 0.45, 0, Math.PI * 2);
+    tx.ellipse(px - ts * 0.16, py + ts * 0.16, ts * 0.2, ts * 0.09, 0, 0, Math.PI * 2);
     tx.fill();
   }
 }
 
-function drawMountain(tx, sx, sy, z, mx, my) {
-  const p1x = sx + z * (0.32 + (tileHash(mx, my, 31) - 0.5) * 0.12);
-  const p2x = sx + z * (0.66 + (tileHash(mx, my, 32) - 0.5) * 0.10);
+function drawMountain(tx, sx, sy, z, mx, my, isPeak) {
+  // 먹산(수묵 산수): 뒤 봉우리는 엷은 먹 번짐, 앞 봉우리는 짙은 먹.
+  // 오른면은 종이빛을 받아 밝고, 왼면에는 준(皴) 붓질. 기슭은 안개로
+  // 종이에 녹아들어 산줄기가 "떠 있는 산수화"처럼 이어진다.
+  const vary = tileHash(mx, my, 36);
+  // 산 타일 일부는 봉우리 없이 먹 번짐만 깔아 "능선 사이 골짜기"가 된다 —
+  // 전부 같은 삼각형이면 산맥이 아니라 삼각형 밭처럼 보인다.
+  if (!isPeak && vary < 0.24) {
+    tx.fillStyle = "rgba(120,112,98,0.35)";
+    tx.beginPath();
+    tx.ellipse(sx + z * 0.5, sy + z * 0.72, z * 0.52, z * 0.3, 0, 0, Math.PI * 2);
+    tx.fill();
+    const mist0 = tx.createLinearGradient(0, sy + z * 0.5, 0, sy + z);
+    mist0.addColorStop(0, "rgba(222,209,178,0)");
+    mist0.addColorStop(1, "rgba(222,209,178,0.75)");
+    tx.fillStyle = mist0;
+    tx.fillRect(sx - z * 0.2, sy + z * 0.5, z * 1.4, z * 0.5);
+    return;
+  }
+  const h1 = (isPeak ? 0.06 : 0.20) + (vary - 0.5) * 0.14;
+  const p1x = sx + z * (0.40 + (tileHash(mx, my, 31) - 0.5) * 0.18);
+  const p2x = sx + z * (0.74 + (tileHash(mx, my, 32) - 0.5) * 0.12);
+  const baseY = sy + z * 0.98;
 
-  // Back peak
-  tx.fillStyle = "rgba(70,55,40,0.85)";
+  // 뒤 봉우리 — 엷은 먹 (절반의 타일에만: 능선 겹침 변화)
+  if (vary > 0.55 || isPeak) {
+    tx.fillStyle = isPeak ? "rgba(104,100,94,0.60)" : "rgba(146,138,124,0.55)";
+    tx.beginPath();
+    tx.moveTo(p2x, sy + z * (h1 + 0.14));
+    tx.lineTo(p2x + z * 0.34, baseY);
+    tx.lineTo(p2x - z * 0.34, baseY);
+    tx.closePath();
+    tx.fill();
+  }
+
+  // 앞 봉우리 — 짙은 먹
+  const peakY = sy + z * h1;
+  tx.fillStyle = isPeak ? "rgba(46,44,42,0.95)" : "rgba(84,78,68,0.92)";
   tx.beginPath();
-  tx.moveTo(p2x, sy + z * 0.18);
-  tx.lineTo(sx + z * 0.97, sy + z * 0.95);
-  tx.lineTo(p2x - z * 0.30, sy + z * 0.95);
+  tx.moveTo(p1x, peakY);
+  tx.lineTo(p1x + z * 0.46, baseY);
+  tx.lineTo(p1x - z * 0.40, baseY);
   tx.closePath();
   tx.fill();
 
-  // Front peak
-  tx.fillStyle = "rgba(95,80,60,0.95)";
+  // 밝은 오른면 — 종이빛 담채
+  tx.fillStyle = "rgba(232,221,196,0.30)";
   tx.beginPath();
-  tx.moveTo(p1x, sy + z * 0.24);
-  tx.lineTo(p1x + z * 0.45, sy + z * 0.95);
-  tx.lineTo(p1x - z * 0.32, sy + z * 0.95);
+  tx.moveTo(p1x, peakY);
+  tx.lineTo(p1x + z * 0.46, baseY);
+  tx.lineTo(p1x + z * 0.10, baseY);
   tx.closePath();
   tx.fill();
 
-  // Snow cap on front peak
-  tx.fillStyle = "rgba(232,228,212,0.85)";
-  tx.beginPath();
-  tx.moveTo(p1x, sy + z * 0.24);
-  tx.lineTo(p1x + z * 0.16, sy + z * 0.42);
-  tx.lineTo(p1x + z * 0.04, sy + z * 0.40);
-  tx.lineTo(p1x - z * 0.04, sy + z * 0.42);
-  tx.lineTo(p1x - z * 0.13, sy + z * 0.42);
-  tx.closePath();
-  tx.fill();
+  // 설봉(통행 불가): 꼭대기에 종이빛 눈
+  if (isPeak) {
+    tx.fillStyle = "rgba(240,236,224,0.9)";
+    tx.beginPath();
+    tx.moveTo(p1x, peakY);
+    tx.lineTo(p1x + z * 0.13, peakY + z * 0.17);
+    tx.lineTo(p1x + z * 0.02, peakY + z * 0.14);
+    tx.lineTo(p1x - z * 0.05, peakY + z * 0.18);
+    tx.lineTo(p1x - z * 0.11, peakY + z * 0.16);
+    tx.closePath();
+    tx.fill();
+  }
 
-  // Shadow side
-  tx.fillStyle = "rgba(0,0,0,0.20)";
-  tx.beginPath();
-  tx.moveTo(p1x, sy + z * 0.24);
-  tx.lineTo(p1x - z * 0.32, sy + z * 0.95);
-  tx.lineTo(p1x, sy + z * 0.95);
-  tx.closePath();
-  tx.fill();
+  // 준법 — 왼면의 마른 붓 사선
+  tx.strokeStyle = "rgba(34,32,30,0.45)";
+  tx.lineWidth = Math.max(1, z * 0.035);
+  for (let i = 0; i < 3; i++) {
+    const t0 = 0.3 + i * 0.22;
+    tx.beginPath();
+    tx.moveTo(p1x - z * 0.36 * t0, peakY + (baseY - peakY) * t0);
+    tx.lineTo(p1x - z * 0.05, peakY + (baseY - peakY) * (t0 - 0.16));
+    tx.stroke();
+  }
+
+  // 기슭 안개 — 종이로 녹아드는 띠
+  const mist = tx.createLinearGradient(0, sy + z * 0.62, 0, baseY);
+  mist.addColorStop(0, "rgba(222,209,178,0)");
+  mist.addColorStop(1, "rgba(222,209,178,0.8)");
+  tx.fillStyle = mist;
+  tx.fillRect(sx - z * 0.2, sy + z * 0.62, z * 1.4, z * 0.38);
 }
 
 function drawHill(tx, sx, sy, z, mx, my) {
+  // 담채 둔덕 + 등고선 붓질 두세 가닥 — 고지도의 구릉 표기법.
   const cx = sx + z * (0.5 + (tileHash(mx, my, 41) - 0.5) * 0.18);
-  const cy = sy + z * 0.85;
-  // Base
-  tx.fillStyle = "rgba(115,86,52,0.55)";
+  const cy = sy + z * 0.82;
+  tx.fillStyle = "rgba(176,158,122,0.45)";
   tx.beginPath();
-  tx.ellipse(cx, cy, z * 0.45, z * 0.34, 0, Math.PI, 2 * Math.PI);
+  tx.ellipse(cx, cy, z * 0.44, z * 0.30, 0, Math.PI, 2 * Math.PI);
   tx.fill();
-  // Highlight on top
-  tx.fillStyle = "rgba(195,165,115,0.45)";
-  tx.beginPath();
-  tx.ellipse(cx - z * 0.10, cy - z * 0.06, z * 0.30, z * 0.20, 0, Math.PI, 2 * Math.PI);
-  tx.fill();
-  // Tiny grass tufts
-  tx.fillStyle = "rgba(70,90,40,0.6)";
+  tx.strokeStyle = "rgba(96,84,62,0.6)";
+  tx.lineWidth = Math.max(1, z * 0.045);
   for (let i = 0; i < 3; i++) {
-    const tx2 = cx + (tileHash(mx + i, my, 43) - 0.5) * z * 0.5;
-    const ty2 = cy - z * 0.12 - tileHash(mx, my + i, 44) * z * 0.1;
-    tx.fillRect(tx2, ty2, Math.max(1, z * 0.04), Math.max(1, z * 0.06));
+    const k = 1 - i * 0.3;
+    tx.beginPath();
+    tx.ellipse(cx, cy - z * 0.02 * i, z * 0.42 * k, z * 0.28 * k, 0, Math.PI * 1.05, Math.PI * 1.95);
+    tx.stroke();
   }
+  // 양지 하이라이트
+  tx.fillStyle = "rgba(236,226,200,0.25)";
+  tx.beginPath();
+  tx.ellipse(cx - z * 0.12, cy - z * 0.10, z * 0.2, z * 0.1, -0.4, 0, Math.PI * 2);
+  tx.fill();
 }
 
-function drawRiver(tx, sx, sy, z, mx, my) {
-  // 2 wave lines
-  tx.strokeStyle = "rgba(155,195,225,0.55)";
+function drawRiver(tx, sx, sy, z, mx, my, map) {
+  // 강은 타일 사슬이 아니라 이어진 붓 리본이어야 한다. 이웃 물 타일(대각 포함)
+  // 중심으로 둥근 캡 스트로크를 그어 지그재그 격자 틈을 메운 뒤, 그 위에
+  // 먹 물결을 얹는다.
+  const w = map.width, h = map.height;
+  const isW = (x, y) => x >= 0 && y >= 0 && x < w && y < h && !!WATER_IDS[map.tiles[y * w + x]];
+  const ccx = sx + z * 0.5, ccy = sy + z * 0.5;
+  tx.lineCap = "round";
+  // 넓은 리본(옅은 물빛) → 중심선(깊은 물빛) 두 겹.
+  for (const [width2, color] of [[0.72, "rgba(168,186,190,0.95)"], [0.34, "rgba(128,152,162,0.8)"]]) {
+    tx.strokeStyle = color;
+    tx.lineWidth = z * width2;
+    let linked = false;
+    for (const [ddx, ddy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
+      if (!isW(mx + ddx, my + ddy)) continue;
+      linked = true;
+      tx.beginPath();
+      tx.moveTo(ccx, ccy);
+      tx.lineTo(ccx + ddx * z, ccy + ddy * z);
+      tx.stroke();
+    }
+    if (!linked) {
+      tx.beginPath();
+      tx.arc(ccx, ccy, z * width2 * 0.5, 0, Math.PI * 2);
+      tx.fillStyle = color;
+      tx.fill();
+    }
+  }
+  tx.lineCap = "butt";
+  // 쪽빛 담채 위 먹 물결 — 수묵화의 강 표기. 반짝임은 실시간 글린트가 얹는다.
+  tx.strokeStyle = "rgba(74,104,124,0.6)";
   tx.lineWidth = Math.max(1, z * 0.05);
   for (let i = 0; i < 2; i++) {
     const wy = sy + z * (0.30 + i * 0.40 + (tileHash(mx, my + i, 51) - 0.5) * 0.08);
     tx.beginPath();
     tx.moveTo(sx, wy);
-    tx.bezierCurveTo(
-      sx + z * 0.30, wy - z * 0.06,
-      sx + z * 0.70, wy + z * 0.06,
-      sx + z, wy
-    );
+    tx.bezierCurveTo(sx + z * 0.30, wy - z * 0.07, sx + z * 0.70, wy + z * 0.07, sx + z, wy);
     tx.stroke();
   }
-  // Deeper-blue patch
-  tx.fillStyle = "rgba(30,75,125,0.30)";
+  // 깊은 물 얼룩
+  tx.fillStyle = "rgba(58,90,114,0.25)";
   tx.beginPath();
-  tx.ellipse(sx + z * (0.4 + tileHash(mx, my, 53) * 0.2), sy + z * 0.6, z * 0.22, z * 0.12, 0, 0, Math.PI * 2);
+  tx.ellipse(sx + z * (0.4 + tileHash(mx, my, 53) * 0.2), sy + z * 0.6, z * 0.24, z * 0.12, 0, 0, Math.PI * 2);
   tx.fill();
+  // 종이빛 잔물결 한 가닥
+  tx.strokeStyle = "rgba(240,243,236,0.35)";
+  tx.lineWidth = Math.max(1, z * 0.03);
+  const hy2 = sy + z * (0.45 + (tileHash(mx, my, 55) - 0.5) * 0.2);
+  tx.beginPath();
+  tx.moveTo(sx + z * 0.25, hy2);
+  tx.quadraticCurveTo(sx + z * 0.5, hy2 - z * 0.04, sx + z * 0.75, hy2);
+  tx.stroke();
 }
 
 function drawMarsh(tx, sx, sy, z, mx, my) {
-  for (let i = 0; i < 4; i++) {
+  // 물 얼룩 + 먹으로 그은 갈대 — 몇 획이면 늪이 된다.
+  for (let i = 0; i < 3; i++) {
     const px = sx + z * (0.12 + tileHash(mx * 7 + i, my * 3, 61) * 0.76);
-    const py = sy + z * (0.12 + tileHash(mx * 5 + i, my * 9, 63) * 0.76);
-    tx.fillStyle = "rgba(40,55,28,0.55)";
+    const py = sy + z * (0.15 + tileHash(mx * 5 + i, my * 9, 63) * 0.72);
+    tx.fillStyle = "rgba(112,132,132,0.30)";
     tx.beginPath();
-    tx.ellipse(px, py, z * 0.10, z * 0.05, 0, 0, Math.PI * 2);
+    tx.ellipse(px, py, z * 0.14, z * 0.06, 0, 0, Math.PI * 2);
     tx.fill();
   }
-  // Reed pixels
-  tx.fillStyle = "rgba(120,140,80,0.65)";
-  for (let i = 0; i < 6; i++) {
-    const px = sx + tileHash(mx * 4 + i, my * 6, 71) * z * 0.95;
-    const py = sy + tileHash(mx * 8 + i, my * 2, 73) * z * 0.95;
-    tx.fillRect(px, py, Math.max(1, z * 0.05), Math.max(1, z * 0.12));
+  tx.strokeStyle = "rgba(74,84,52,0.8)";
+  tx.lineWidth = Math.max(1, z * 0.04);
+  for (let i = 0; i < 5; i++) {
+    const px = sx + z * (0.1 + tileHash(mx * 4 + i, my * 6, 71) * 0.8);
+    const py = sy + z * (0.25 + tileHash(mx * 8 + i, my * 2, 73) * 0.6);
+    const hgt = z * (0.14 + tileHash(mx + i, my, 75) * 0.08);
+    tx.beginPath();
+    tx.moveTo(px, py + hgt);
+    tx.quadraticCurveTo(px + hgt * 0.2, py + hgt * 0.4, px + hgt * 0.1, py);
+    tx.stroke();
+    // 이삭 끝 점
+    tx.fillStyle = "rgba(74,84,52,0.8)";
+    tx.fillRect(px + hgt * 0.06, py - z * 0.015, Math.max(1, z * 0.05), Math.max(1, z * 0.03));
   }
 }
 
@@ -308,7 +507,7 @@ function drawRoad(tx, sx, sy, z, mx, my, map) {
   const cx = sx + z * 0.5, cy = sy + z * 0.5;
   const band = z * 0.32;
 
-  tx.fillStyle = "rgba(135,108,68,0.85)";
+  tx.fillStyle = "rgba(168,140,100,0.8)";
   if (E || W) tx.fillRect(sx, cy - band / 2, z, band);
   if (N || S) tx.fillRect(cx - band / 2, sy, band, z);
   if (!N && !S && !E && !W) {
@@ -317,7 +516,7 @@ function drawRoad(tx, sx, sy, z, mx, my, map) {
   }
 
   // Center darker tracks
-  tx.fillStyle = "rgba(80,55,30,0.45)";
+  tx.fillStyle = "rgba(104,80,52,0.4)";
   if (E || W) {
     tx.fillRect(sx, cy - band / 2 + band * 0.25, z, Math.max(1, band * 0.12));
     tx.fillRect(sx, cy + band / 2 - band * 0.37, z, Math.max(1, band * 0.12));
@@ -332,11 +531,11 @@ function drawCity(tx, sx, sy, z, mx, my) {
   // Stone-block tile with tower in center
   const inset = z * 0.06;
   // Wall area
-  tx.fillStyle = "rgba(120,118,110,0.6)";
+  tx.fillStyle = "rgba(205,193,168,0.7)";
   tx.fillRect(sx + inset, sy + inset, z - inset * 2, z - inset * 2);
   // Bricks
   const bw = z * 0.18, bh = z * 0.12;
-  tx.strokeStyle = "rgba(50,46,40,0.55)";
+  tx.strokeStyle = "rgba(96,84,66,0.5)";
   tx.lineWidth = 1;
   for (let yi = 0; yi < 5; yi++) {
     for (let xi = 0; xi < 5; xi++) {
@@ -350,10 +549,10 @@ function drawCity(tx, sx, sy, z, mx, my) {
   }
   // Central tower
   const tw = z * 0.34, th = z * 0.42;
-  tx.fillStyle = "rgba(80,76,68,0.92)";
+  tx.fillStyle = "rgba(124,112,92,0.92)";
   tx.fillRect(sx + (z - tw) / 2, sy + (z - th) / 2, tw, th);
   // Battlements
-  tx.fillStyle = "rgba(40,38,34,0.95)";
+  tx.fillStyle = "rgba(72,62,48,0.95)";
   const merlons = 4;
   const mw = tw / (merlons * 2 - 1);
   for (let i = 0; i < merlons; i++) {
@@ -371,18 +570,45 @@ function drawCity(tx, sx, sy, z, mx, my) {
 
 function drawPlain(tx, sx, sy, z, mx, my) {
   // Grass speckles
-  tx.fillStyle = "rgba(140,118,72,0.55)";
+  tx.fillStyle = "rgba(130,108,72,0.35)";
   for (let i = 0; i < 6; i++) {
     const px = sx + tileHash(mx * 5 + i, my * 7, 91) * z;
     const py = sy + tileHash(mx * 3 + i, my * 11, 93) * z;
     tx.fillRect(px, py, Math.max(1, z * 0.03), Math.max(1, z * 0.03));
   }
+  // 풀밭 패치 위에는 풀 다발 — 배경색(tileBaseRGB)과 같은 노이즈를 샘플해
+  // 초록 지역에서만 돋아난다.
+  if (macroNoise(mx, my, 14, 13) > 0.05) {
+    tx.strokeStyle = "rgba(104,118,64,0.6)";
+    tx.lineWidth = Math.max(1, z * 0.05);
+    for (let i = 0; i < 4; i++) {
+      const gx2 = sx + z * (0.1 + tileHash(mx * 6 + i, my * 8, 101) * 0.8);
+      const gy2 = sy + z * (0.2 + tileHash(mx * 2 + i, my * 9, 103) * 0.7);
+      const gh = z * (0.10 + tileHash(mx + i, my, 105) * 0.08);
+      tx.beginPath();
+      tx.moveTo(gx2, gy2 + gh);
+      tx.quadraticCurveTo(gx2 + gh * 0.3, gy2 + gh * 0.4, gx2 + gh * 0.15, gy2);
+      tx.stroke();
+    }
+  }
+  // 가끔 바위
+  if (tileHash(mx, my, 107) < 0.035) {
+    const rx2 = sx + tileHash(mx, my, 108) * z * 0.8 + z * 0.1;
+    const ry2 = sy + tileHash(mx, my, 109) * z * 0.8 + z * 0.1;
+    const rr = z * 0.10;
+    tx.fillStyle = "rgba(30,25,20,0.4)";
+    tx.beginPath(); tx.ellipse(rx2 + rr * 0.3, ry2 + rr * 0.4, rr, rr * 0.6, 0, 0, Math.PI * 2); tx.fill();
+    tx.fillStyle = "rgb(128,118,104)";
+    tx.beginPath(); tx.ellipse(rx2, ry2, rr, rr * 0.7, 0, 0, Math.PI * 2); tx.fill();
+    tx.fillStyle = "rgba(190,182,166,0.7)";
+    tx.beginPath(); tx.ellipse(rx2 - rr * 0.25, ry2 - rr * 0.2, rr * 0.45, rr * 0.3, 0, 0, Math.PI * 2); tx.fill();
+  }
   // Occasional flower
   if (tileHash(mx, my, 95) < 0.12) {
     const fx = sx + tileHash(mx, my, 97) * z * 0.9;
     const fy = sy + tileHash(mx, my, 99) * z * 0.9;
-    tx.fillStyle = "rgba(220,200,90,0.75)";
-    tx.fillRect(fx, fy, Math.max(2, z * 0.06), Math.max(2, z * 0.06));
+    tx.fillStyle = "rgba(176,78,52,0.55)";
+    tx.fillRect(fx, fy, Math.max(2, z * 0.05), Math.max(2, z * 0.05));
   }
 }
 
@@ -526,6 +752,287 @@ function drawCrowd(ctx2, v, a, hx, hy, r, z, isMine, fr, fg, fb, moving, w, h) {
   return drawn;
 }
 
+// --- 부드러운 안개 캔버스 -----------------------------------------------
+// 1px = 1타일. vis 버퍼(0 미탐험 / 1 탐험 / 2 가시)를 알파 채널로 변환해 두고,
+// 매 프레임은 스무딩 확대 drawImage 한 번이면 끝난다.
+let fogCanvas = null, fogCtx = null, fogImg = null, lastVisRef = null, fogMottle = null;
+
+function ensureFogCanvas(v, w, h) {
+  if (!v.vis) return;
+  if (!fogCanvas || fogCanvas.width !== w || fogCanvas.height !== h) {
+    fogCanvas = document.createElement("canvas");
+    fogCanvas.width = w; fogCanvas.height = h;
+    fogCtx = fogCanvas.getContext("2d");
+    fogImg = fogCtx.createImageData(w, h);
+    // 고지도 문법: 미탐험 지역은 "검은 어둠"이 아니라 "아직 그리지 않은 종이"다.
+    // 색은 한 번만 깔고(종이색) 이후엔 알파만 갱신한다. 얼룩(mottle)은 위치
+    // 고정 노이즈로 미리 계산해 두어 재굽기가 알파 쓰기만으로 끝나게 한다.
+    const d = fogImg.data;
+    fogMottle = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const p = i * 4;
+        const warm = macroNoise(x, y, 23, 61) * 14;
+        d[p] = clampByte(214 + warm); d[p + 1] = clampByte(200 + warm * 0.8); d[p + 2] = clampByte(170 + warm * 0.4);
+        fogMottle[i] = (tileHash(x, y, 67) * 18) | 0;
+      }
+    }
+    lastVisRef = null;
+  }
+  if (lastVisRef === v.vis) return;
+  lastVisRef = v.vis;
+  const d = fogImg.data;
+  const vis = v.vis;
+  const n = Math.min(vis.length, w * h);
+  for (let i = 0; i < n; i++) {
+    const vv = vis[i];
+    d[i * 4 + 3] = vv === 2 ? 0 : vv === 1 ? 118 + (fogMottle[i] >> 1) : 232 + (fogMottle[i] >> 2);
+  }
+  fogCtx.putImageData(fogImg, 0, 0);
+}
+
+// --- 날씨 연출 -------------------------------------------------------------
+// 서버의 오늘 날씨(view.weather.kind)를 화면 공간 파티클과 틴트로 보여준다.
+// 행군이 느려진 "이유"가 화면에 보여야 수치가 체감이 된다. 전부 스크린 공간이라
+// 줌/카메라와 무관하게 일정한 밀도를 유지하고, 파티클 수백 개 수준이라 싸다.
+let wxParticles = [];
+let wxKind = null;
+let wxLightning = 0;      // 번개 플래시 잔여 ms (storm)
+let wxLastT = 0;
+
+function initWeatherParticles(kind) {
+  wxKind = kind;
+  wxParticles = [];
+  const W = window.innerWidth, H = window.innerHeight;
+  const mk = (n, f) => { for (let i = 0; i < n; i++) wxParticles.push(f()); };
+  if (kind === "rain" || kind === "storm") {
+    mk(kind === "storm" ? 220 : 140, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      len: 9 + Math.random() * 14,
+      sp: 650 + Math.random() * 420,
+      drift: kind === "storm" ? 210 + Math.random() * 120 : 40 + Math.random() * 50,
+      a: 0.25 + Math.random() * 0.3,
+    }));
+  } else if (kind === "snow") {
+    mk(150, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: 1 + Math.random() * 2.2,
+      sp: 35 + Math.random() * 50,
+      ph: Math.random() * Math.PI * 2,
+      a: 0.4 + Math.random() * 0.45,
+    }));
+  } else if (kind === "fog") {
+    // 떠다니는 큰 안개 뭉치 — 소수의 거대 타원이 천천히 흐른다.
+    mk(7, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      rx: 180 + Math.random() * 320, ry: 60 + Math.random() * 120,
+      sp: 8 + Math.random() * 14,
+      a: 0.05 + Math.random() * 0.06,
+    }));
+  } else if (kind === "wind" || kind === "drought") {
+    // 바람에 날리는 잎/흙먼지 줄기.
+    mk(46, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      sp: 260 + Math.random() * 260,
+      wob: Math.random() * Math.PI * 2,
+      a: 0.22 + Math.random() * 0.25,
+      leaf: Math.random() < (kind === "wind" ? 0.5 : 0.15),
+    }));
+  }
+}
+
+function drawWeatherFX(v) {
+  const kind = v.weather && v.weather.kind;
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - wxLastT) / 1000) || 0.016;
+  wxLastT = now;
+  if (kind !== wxKind) initWeatherParticles(kind);
+  const W = window.innerWidth, H = window.innerHeight;
+  const paused = (v.speed || 0) === 0;
+
+  // 1) 전역 틴트 — 날씨의 공기색.
+  const TINT = {
+    rain:    "rgba(40,60,95,0.13)",
+    storm:   "rgba(16,24,46,0.30)",
+    snow:    "rgba(205,225,255,0.10)",
+    fog:     "rgba(190,200,215,0.14)",
+    drought: "rgba(255,160,60,0.09)",
+    wind:    "rgba(225,215,170,0.05)",
+  }[kind];
+  if (TINT) {
+    ctx.fillStyle = TINT;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // 2) 파티클.
+  if (kind === "rain" || kind === "storm") {
+    ctx.lineWidth = 1.3;
+    ctx.lineCap = "round";
+    for (const p of wxParticles) {
+      if (!paused) {
+        p.y += p.sp * dt;
+        p.x += p.drift * dt;
+        if (p.y > H + 20) { p.y = -20; p.x = Math.random() * W; }
+        if (p.x > W + 20) p.x -= W + 40;
+      }
+      const slant = p.drift / p.sp;
+      ctx.strokeStyle = `rgba(170,200,235,${p.a})`;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x - p.len * slant, p.y - p.len);
+      ctx.stroke();
+    }
+    // 폭풍우 번개: 평균 ~6초에 한 번, 2단 플래시.
+    if (kind === "storm" && !paused) {
+      if (wxLightning <= 0 && Math.random() < dt / 6) wxLightning = 220;
+      if (wxLightning > 0) {
+        wxLightning -= dt * 1000;
+        const ph = wxLightning > 110 ? (220 - wxLightning) / 110 : wxLightning / 110;
+        ctx.fillStyle = `rgba(235,240,255,${0.32 * ph})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
+  } else if (kind === "snow") {
+    ctx.fillStyle = "#fff";
+    for (const p of wxParticles) {
+      if (!paused) {
+        p.ph += dt * 1.6;
+        p.y += p.sp * dt;
+        p.x += Math.sin(p.ph) * 22 * dt;
+        if (p.y > H + 6) { p.y = -6; p.x = Math.random() * W; }
+      }
+      ctx.globalAlpha = p.a;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else if (kind === "fog") {
+    for (const p of wxParticles) {
+      if (!paused) {
+        p.x += p.sp * dt;
+        if (p.x - p.rx > W) p.x = -p.rx;
+      }
+      const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.rx);
+      g.addColorStop(0, `rgba(205,212,225,${p.a})`);
+      g.addColorStop(1, "rgba(205,212,225,0)");
+      ctx.fillStyle = g;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.scale(1, p.ry / p.rx);
+      ctx.translate(-p.x, -p.y);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  } else if (kind === "wind" || kind === "drought") {
+    for (const p of wxParticles) {
+      if (!paused) {
+        p.wob += dt * 3;
+        p.x += p.sp * dt;
+        p.y += Math.sin(p.wob) * 36 * dt;
+        if (p.x > W + 10) { p.x = -10; p.y = Math.random() * H; }
+      }
+      if (p.leaf) {
+        ctx.fillStyle = `rgba(150,160,70,${p.a})`;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.wob);
+        ctx.fillRect(-2.6, -1.3, 5.2, 2.6);
+        ctx.restore();
+      } else {
+        ctx.strokeStyle = kind === "drought" ? `rgba(210,170,110,${p.a * 0.8})` : `rgba(200,195,170,${p.a * 0.7})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.quadraticCurveTo(p.x - 7, p.y - 2 + Math.sin(p.wob) * 2, p.x - 14, p.y);
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+// --- 종이 결(한지 섬유) 패턴: 한 번 구워 전체 지도 위에 낮은 알파로 반복.
+let grainPattern = null;
+function drawPaperGrain(dx, dy, wPx, hPx) {
+  if (!grainPattern) {
+    const c = document.createElement("canvas");
+    c.width = c.height = 256;
+    const g = c.getContext("2d");
+    for (let i = 0; i < 1500; i++) {
+      const a = 0.015 + Math.random() * 0.05;
+      g.fillStyle = Math.random() < 0.55 ? `rgba(112,88,56,${a})` : `rgba(255,250,235,${a * 0.9})`;
+      g.fillRect(Math.random() * 256, Math.random() * 256, Math.random() < 0.3 ? 2 : 1, 1);
+    }
+    g.strokeStyle = "rgba(118,94,60,0.06)";
+    for (let i = 0; i < 46; i++) {
+      const x = Math.random() * 256, y = Math.random() * 256;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.quadraticCurveTo(x + 9, y + 3, x + 20, y + 1 + Math.random() * 6);
+      g.stroke();
+    }
+    grainPattern = ctx.createPattern(c, "repeat");
+  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(dx, dy, wPx, hPx);
+  ctx.clip();
+  ctx.fillStyle = grainPattern;
+  ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+  ctx.restore();
+}
+
+// --- 두루마리 틀: 지도 가장자리의 먹 테두리 + 안쪽 가는 선.
+function drawScrollFrame(dx, dy, wPx, hPx) {
+  ctx.strokeStyle = "rgba(58,44,26,0.85)";
+  ctx.lineWidth = Math.max(2.5, Math.min(9, wPx * 0.003));
+  ctx.strokeRect(dx, dy, wPx, hPx);
+  ctx.strokeStyle = "rgba(128,102,64,0.45)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(dx + 5, dy + 5, wPx - 10, hPx - 10);
+}
+
+// --- 낙관(落款): 화면 우하단의 붉은 도장 — 고지도의 서명.
+function drawSeal() {
+  const sz = 44;
+  const x = window.innerWidth - sz - 16, y = window.innerHeight - sz - 44;
+  ctx.save();
+  ctx.translate(x + sz / 2, y + sz / 2);
+  ctx.rotate(-0.055);
+  ctx.fillStyle = "rgba(156,42,30,0.72)";
+  ctx.fillRect(-sz / 2, -sz / 2, sz, sz);
+  ctx.strokeStyle = "rgba(244,234,214,0.55)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(-sz / 2 + 3.5, -sz / 2 + 3.5, sz - 7, sz - 7);
+  ctx.fillStyle = "rgba(246,238,218,0.92)";
+  ctx.font = "bold 16px serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("三", 0, -9);
+  ctx.fillText("國", 0, 9);
+  ctx.restore();
+}
+
+// --- 비네트: 가장자리를 살짝 어둡게 — 화면에 깊이가 생긴다. 리사이즈 때만 재생성.
+let vignetteGrad = null, vignetteKey = "";
+function drawVignette() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const key = W + "x" + H;
+  if (vignetteKey !== key) {
+    const r = Math.hypot(W, H) / 2;
+    vignetteGrad = ctx.createRadialGradient(W / 2, H / 2, r * 0.58, W / 2, H / 2, r * 1.02);
+    vignetteGrad.addColorStop(0, "rgba(0,0,0,0)");
+    vignetteGrad.addColorStop(0.72, "rgba(72,46,18,0.10)");
+    vignetteGrad.addColorStop(1, "rgba(52,32,12,0.42)");
+    vignetteKey = key;
+  }
+  ctx.fillStyle = vignetteGrad;
+  ctx.fillRect(0, 0, W, H);
+}
+
 // --- Main draw ---
 
 function draw() {
@@ -551,6 +1058,10 @@ function draw() {
   const wPx = w * z, hPx = h * z;
   const dx = Math.round(center.x - wPx / 2);
   const dy = Math.round(center.y - hPx / 2);
+  // 지도 바깥 = 두루마리가 놓인 책상. 어두운 목재 톤이 종이를 띄워 준다.
+  ctx.fillStyle = "#171109";
+  ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
   // Base layer: whole map at low res — covers zoomed-out views and chunk gaps.
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "low";
@@ -592,9 +1103,41 @@ function draw() {
     evictChunks();
   }
 
+  // 물 반짝임: 보이는 물 타일 위에서 천천히 명멸하는 글린트. 타일 좌표 해시로
+  // 위치·위상이 결정되므로 프레임 간 연속적이고(팝핑 없음), 격자 스트라이드
+  // 샘플링이라 줌인 상태에서만 수천 번 미만의 조회로 끝난다.
+  if (z >= 5) {
+    const tl2 = screenToTile(0, 0);
+    const br2 = screenToTile(window.innerWidth, window.innerHeight);
+    const gx0 = Math.max(0, Math.floor(tl2.x)), gy0 = Math.max(0, Math.floor(tl2.y));
+    const gx1 = Math.min(w - 1, Math.ceil(br2.x)), gy1 = Math.min(h - 1, Math.ceil(br2.y));
+    const tNow = Date.now();
+    ctx.fillStyle = "#dff2ff";
+    for (let ty = gy0; ty <= gy1; ty += 2) {
+      for (let tx2 = gx0; tx2 <= gx1; tx2 += 2) {
+        const tid = map.tiles[ty * w + tx2];
+        if (tid !== "river" && tid !== "deep_river") continue;
+        if (tileHash(tx2, ty, 78) > 0.22) continue;         // 일부 타일만 반짝임 후보
+        if ((v.vis[ty * w + tx2] || 0) !== 2) continue;
+        const ph = ((tNow / 1400) + tileHash(tx2, ty, 77) * 7) % 1;
+        const al = Math.sin(Math.PI * ph);
+        if (al < 0.08) continue;
+        const s2 = tileToScreen(
+          tx2 + (tileHash(tx2, ty, 79) - 0.5) * 0.8,
+          ty + (tileHash(tx2, ty, 81) - 0.5) * 0.8
+        );
+        ctx.globalAlpha = al * 0.75;
+        const gs2 = Math.max(1, z * 0.09);
+        ctx.fillRect(s2.x - gs2 * 1.6, s2.y - gs2 * 0.4, gs2 * 3.2, gs2 * 0.8);
+        ctx.fillRect(s2.x - gs2 * 0.4, s2.y - gs2 * 1.6, gs2 * 0.8, gs2 * 3.2);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
   // 계절 분위기 틴트 — subtle full-screen wash (가을 황금빛, 겨울 청백, 여름 양광).
   if (v.season) {
-    const tints = [null, "rgba(255,240,170,0.04)", "rgba(255,185,80,0.07)", "rgba(175,200,255,0.10)"];
+    const tints = [null, "rgba(255,235,150,0.05)", "rgba(215,130,40,0.08)", "rgba(150,172,215,0.13)"];
     const tint = tints[v.season.idx];
     if (tint) {
       ctx.fillStyle = tint;
@@ -602,27 +1145,20 @@ function draw() {
     }
   }
 
-  // Fog overlay per tile (visible portion). On the ×5 map a fully zoomed-out
-  // viewport spans ~500k tiles, so fog samples coarser as you zoom out — the
-  // step quads are visually identical at those zoom levels.
-  const tl = screenToTile(0, 0);
-  const br = screenToTile(window.innerWidth, window.innerHeight);
-  const fogStep = z < 1.5 ? 4 : z < 3 ? 2 : 1;
-  const x0 = Math.max(0, Math.floor(tl.x / fogStep) * fogStep - fogStep);
-  const y0 = Math.max(0, Math.floor(tl.y / fogStep) * fogStep - fogStep);
-  const x1 = Math.min(w - 1, Math.ceil(br.x) + 1);
-  const y1 = Math.min(h - 1, Math.ceil(br.y) + 1);
-
-  for (let y = y0; y <= y1; y += fogStep) {
-    for (let x = x0; x <= x1; x += fogStep) {
-      const vis = v.vis[y * w + x] || 0;
-      if (vis === 2) continue;
-      const s = tileToScreen(x, y);
-      ctx.fillStyle = vis === 0 ? "rgba(8,4,2,0.86)" : "rgba(8,4,2,0.42)";
-      const px = z * fogStep;
-      ctx.fillRect(Math.floor(s.x - z / 2), Math.floor(s.y - z / 2), Math.ceil(px) + 1, Math.ceil(px) + 1);
-    }
+  // 안개(fog of war): 타일 1개 = 1픽셀짜리 오프스크린 캔버스에 알파로 굽고,
+  // 화면에는 스무딩 확대로 1번만 drawImage 한다. 경계가 부드러운 그라디언트로
+  // 번지고(그래픽), 예전의 "보이는 타일마다 fillRect" 루프도 사라진다(성능).
+  // vis 는 스냅샷마다 새 Uint8Array 로 교체되므로 참조 비교만으로 재굽기를 감지.
+  ensureFogCanvas(v, w, h);
+  if (fogCanvas) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "low";
+    ctx.drawImage(fogCanvas, dx, dy, wPx, hPx);
   }
+
+  // 종이 결은 지형과 안개(빈 종이) 모두를 덮는다 — 전부 같은 한지 위다.
+  drawPaperGrain(dx, dy, wPx, hPx);
+  drawScrollFrame(dx, dy, wPx, hPx);
 
   // Cities: walled compound with corner towers, gates, moat, interior quarter +
   // flag + name + (siege progress bar if capturing). 2026-05: heavy detail pass.
@@ -634,8 +1170,8 @@ function draw() {
     const wallExtra = walls ? 0.4 + walls * 0.20 : 0;
     const cw = (compoundR + wallExtra) * z;
 
-    // Compound shadow
-    ctx.fillStyle = "rgba(0,0,0,0.32)";
+    // Compound shadow — 종이 위라 그림자는 연하게.
+    ctx.fillStyle = "rgba(60,45,25,0.20)";
     ctx.beginPath();
     ctx.ellipse(s.x + 3, s.y + 5, cw * 1.05, cw * 0.55, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -648,7 +1184,7 @@ function draw() {
     }
 
     // Outer wall fill
-    ctx.fillStyle = isVillage ? "rgba(96,84,62,0.8)" : "rgba(70,66,58,0.85)";
+    ctx.fillStyle = isVillage ? "rgba(152,132,102,0.88)" : "rgba(122,112,96,0.92)";
     ctx.fillRect(s.x - cw, s.y - cw, cw * 2, cw * 2);
     // Double wall ring at walls 3 (concentric inner line)
     if (walls >= 3) {
@@ -657,7 +1193,7 @@ function draw() {
       ctx.strokeRect(s.x - cw * 0.78, s.y - cw * 0.78, cw * 1.56, cw * 1.56);
     }
     // Inner courtyard
-    ctx.fillStyle = isVillage ? "rgba(150,132,100,0.7)" : "rgba(140,130,110,0.7)";
+    ctx.fillStyle = isVillage ? "rgba(216,202,174,0.85)" : "rgba(212,198,170,0.85)";
     const inset = Math.max(2, cw * 0.18);
     ctx.fillRect(s.x - cw + inset, s.y - cw + inset, cw * 2 - inset * 2, cw * 2 - inset * 2);
 
@@ -665,7 +1201,7 @@ function draw() {
       // Battlement merlons along all 4 walls
       const merlons = c.isCapital ? 7 : 5;
       const mw = (cw * 2) / (merlons * 2);
-      ctx.fillStyle = "#1a1410";
+      ctx.fillStyle = "#4a4030";
       for (let i = 0; i < merlons; i++) {
         const off = i * mw * 2 + mw * 0.5;
         ctx.fillRect(s.x - cw + off, s.y - cw - mw * 0.7, mw, mw * 0.7);          // top
@@ -675,11 +1211,11 @@ function draw() {
       }
       // Corner towers — square bastions with darker caps, bigger with walls.
       const twr = Math.max(3, cw * (0.22 + walls * 0.03));
-      ctx.fillStyle = "rgba(52,48,42,0.95)";
+      ctx.fillStyle = "rgba(96,86,70,0.95)";
       for (const [ox, oy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
         ctx.fillRect(s.x + ox * cw - twr / 2, s.y + oy * cw - twr / 2, twr, twr);
       }
-      ctx.fillStyle = "rgba(30,26,22,0.95)";
+      ctx.fillStyle = "rgba(56,48,38,0.95)";
       for (const [ox, oy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
         ctx.fillRect(s.x + ox * cw - twr / 3, s.y + oy * cw - twr / 3, twr * 0.66, twr * 0.66);
       }
@@ -716,7 +1252,7 @@ function draw() {
 
     // Central keep (palace roof for capitals)
     const kw = cw * 0.55, kh = cw * 0.7;
-    ctx.fillStyle = "rgba(60,55,48,0.95)";
+    ctx.fillStyle = "rgba(92,82,66,0.95)";
     ctx.fillRect(s.x - kw / 2, s.y - kh / 2, kw, kh);
     if (c.isCapital) {
       // Palace: tiered roof in faction color tint
@@ -764,11 +1300,14 @@ function draw() {
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     const lw = ctx.measureText(lbl).width + 8;
-    ctx.fillStyle = "rgba(20,12,6,0.92)";
+    ctx.fillStyle = "rgba(243,235,213,0.94)";
     ctx.fillRect(s.x - lw / 2, s.y + cw + 2, lw, 14);
-    ctx.fillStyle = c.ownerId ? factionColor(c.ownerId) : "#cdcdcd";
+    ctx.strokeStyle = "rgba(90,70,45,0.55)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(s.x - lw / 2, s.y + cw + 2, lw, 14);
+    ctx.fillStyle = c.ownerId ? factionColor(c.ownerId) : "#9a927e";
     ctx.fillRect(s.x - lw / 2, s.y + cw + 2, 3, 14);
-    ctx.fillStyle = "#f0d999";
+    ctx.fillStyle = "#2a2014";
     ctx.fillText(lbl, s.x, s.y + cw + 4);
 
     // Capture progress bar (siege underway)
@@ -803,7 +1342,7 @@ function draw() {
       if (i === 0) ctx.moveTo(ss.x, ss.y);
       else ctx.lineTo(ss.x, ss.y);
     }
-    ctx.strokeStyle = "rgba(255,220,120,0.45)";
+    ctx.strokeStyle = "rgba(128,92,36,0.5)";
     ctx.lineWidth = 1.5;
     ctx.setLineDash([5, 4]);
     ctx.stroke();
@@ -850,12 +1389,17 @@ function draw() {
   }
 
   // Armies - render based on state. Marching = column trail. Defending = disk. Build = square.
+  // 도시 타일 위에 앉은 수비대는 몸체를 그리지 않는다 — 공들여 그린 성곽을
+  // 부대 도형이 통째로 덮어버리면 수도가 평생 안 보인다. 배너/깃발로 충분하다.
+  const cityCoord = new Set();
+  for (const c of v.cities || []) cityCoord.add(c.x + "," + c.y);
   for (const a of v.armies) {
     const r = Math.max(0.5, a.footprint);
     const ri = Math.ceil(r);
     const isMine = a.ownerId === v.you;
     const [fr, fg, fb] = factionRGB(a.ownerId);
     const moving = (a.state === "march" || a.state === "attack" || a.state === "retreat") && a.path && a.path.length > 0;
+    const onCity = !moving && cityCoord.has(a.x + "," + a.y);
 
     // Visual head with sub-tile interpolation.
     let hx = a.x, hy = a.y;
@@ -867,18 +1411,22 @@ function draw() {
     }
     const cs = tileToScreen(hx, hy);
 
-    // Soft drop shadow.
-    ctx.fillStyle = "rgba(0,0,0,0.30)";
-    ctx.beginPath();
-    ctx.ellipse(cs.x + 2, cs.y + 4, r * z * 1.05, r * z * 0.55, 0, 0, Math.PI * 2);
-    ctx.fill();
+    if (!onCity) {
+      // Soft drop shadow.
+      ctx.fillStyle = "rgba(0,0,0,0.30)";
+      ctx.beginPath();
+      ctx.ellipse(cs.x + 2, cs.y + 4, r * z * 1.05, r * z * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     // === Crowd rendering (2026-05): when zoomed in, armies render as actual
     // soldier dots — count scaled by strength tiers, formation by state, lance
     // marks for cavalry, jitter + clash sparks in combat. Budgeted per frame;
     // beyond budget (or zoomed out) falls back to the cheap aggregate shapes.
     const wantCrowd = z >= 5 && crowdDots < CROWD_BUDGET;
-    if (wantCrowd) {
+    if (onCity) {
+      // 도시 수비대: 성곽을 가리지 않도록 몸체 생략. 성벽 위에 주둔 표식만.
+    } else if (wantCrowd) {
       crowdDots += drawCrowd(ctx, v, a, hx, hy, r, z, isMine, fr, fg, fb, moving, w, h);
     } else if (moving) {
       // Column / 장사진: head + a.x,a.y + trail (head→tail order).
@@ -960,6 +1508,18 @@ function draw() {
     // === 전투 현장 마커: 줌 레벨과 무관하게 잘 보이는 ⚔ + 연기 기둥 ===
     if (a.inCombat) {
       const t = Date.now();
+      // 바닥 화염 글로우: 전장이 주황빛으로 일렁인다. 명멸 주기를 부대 id 로
+      // 어긋나게 해 여러 전투가 같은 박자로 깜빡이지 않게 한다.
+      const flick = 0.75 + 0.25 * Math.sin(t / 130 + (a.id.charCodeAt(1) || 0) * 1.7);
+      const glowR = Math.max(14, r * z * 1.6);
+      const glow = ctx.createRadialGradient(cs.x, cs.y, 0, cs.x, cs.y, glowR);
+      glow.addColorStop(0, `rgba(255,150,50,${0.22 * flick})`);
+      glow.addColorStop(0.55, `rgba(255,90,30,${0.10 * flick})`);
+      glow.addColorStop(1, "rgba(255,80,20,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(cs.x, cs.y, glowR, 0, Math.PI * 2);
+      ctx.fill();
       // Smoke puffs drifting upward.
       for (let i = 0; i < 3; i++) {
         const phase = ((t / 900) + i * 0.33) % 1;
@@ -1010,27 +1570,40 @@ function draw() {
       ctx.stroke();
     }
 
-    // Outline (selection)
+    // Outline (selection) — 회전하는 점선 링 + 은은한 글로우 링.
     const isSel = state.selected && state.selected.kind === "army" && state.selected.id === a.id;
     if (isSel) {
-      ctx.strokeStyle = "#fff";
-      ctx.lineWidth = 3;
+      const selR = r * z * 1.05;
+      const tSel = Date.now();
+      ctx.strokeStyle = "rgba(255,255,255,0.25)";
+      ctx.lineWidth = 6;
       ctx.beginPath();
-      ctx.arc(cs.x, cs.y, r * z * 1.05, 0, Math.PI * 2);
+      ctx.arc(cs.x, cs.y, selR, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([9, 7]);
+      ctx.lineDashOffset = -(tSel / 40) % 16;
+      ctx.beginPath();
+      ctx.arc(cs.x, cs.y, selR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineDashOffset = 0;
     }
 
     // Banner with strength label
+    // 도시 주둔 부대는 배너를 성곽 위로 올려 성이 보이게 한다.
+    const by = onCity ? cs.y - z * 2.6 : cs.y;
     const bw = Math.max(46, Math.min(z * r * 0.95, 110));
     const bh = z >= 12 ? 17 : 13;
-    ctx.fillStyle = "rgba(20,12,6,0.92)";
-    ctx.fillRect(cs.x - bw / 2, cs.y - bh / 2, bw, bh);
+    ctx.fillStyle = "rgba(243,235,213,0.94)";
+    ctx.fillRect(cs.x - bw / 2, by - bh / 2, bw, bh);
     ctx.strokeStyle = `rgb(${fr},${fg},${fb})`;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(cs.x - bw / 2, cs.y - bh / 2, bw, bh);
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(cs.x - bw / 2, by - bh / 2, bw, bh);
 
     const ix = cs.x - bw / 2 + 8;
-    const iy = cs.y;
+    const iy = by;
     ctx.fillStyle = `rgb(${fr},${fg},${fb})`;
     if (a.fortLevel > 0 || a.state === "fortified" || a.state === "build") {
       ctx.fillRect(ix - 4, iy - 4, 8, 8);
@@ -1042,11 +1615,11 @@ function draw() {
       ctx.beginPath(); ctx.arc(ix, iy, 4.5, 0, Math.PI * 2); ctx.fill();
     }
 
-    ctx.fillStyle = "#f0d999";
+    ctx.fillStyle = "#241a0e";
     ctx.font = "bold 11px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(formatStrength(a.strength), cs.x + 6, cs.y);
+    ctx.fillText(formatStrength(a.strength), cs.x + 6, by);
 
     if (z >= 9 && (isMine || a.general)) {
       // 장수 깃발 + 상태: ★장수명 우선 표시 (장수 있는 부대는 적군도 표시).
@@ -1057,10 +1630,10 @@ function draw() {
         const lbl = parts.join(" · ");
         ctx.font = a.general ? "bold 10px sans-serif" : "10px sans-serif";
         const lw = ctx.measureText(lbl).width + 8;
-        ctx.fillStyle = "rgba(0,0,0,0.7)";
-        ctx.fillRect(cs.x - lw / 2, cs.y - bh / 2 - 14, lw, 12);
-        ctx.fillStyle = a.general ? "#ffd060" : "#fff";
-        ctx.fillText(lbl, cs.x, cs.y - bh / 2 - 8);
+        ctx.fillStyle = "rgba(243,235,213,0.9)";
+        ctx.fillRect(cs.x - lw / 2, by - bh / 2 - 14, lw, 12);
+        ctx.fillStyle = a.general ? "#8a5410" : "#2a2014";
+        ctx.fillText(lbl, cs.x, by - bh / 2 - 8);
       }
     }
 
@@ -1093,14 +1666,14 @@ function draw() {
     if (isMine && a.policy && a.policy.kind !== "manual") {
       const px = cs.x - bw / 2 - 7;
       const py = cs.y;
-      ctx.fillStyle = "rgba(20,12,6,0.92)";
+      ctx.fillStyle = "rgba(243,235,213,0.94)";
       ctx.beginPath();
       ctx.arc(px, py, 7, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = "#ffd060";
+      ctx.strokeStyle = "#8a5410";
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = "#ffd060";
+      ctx.fillStyle = "#7a480c";
       ctx.font = "bold 9px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -1110,6 +1683,12 @@ function draw() {
       ctx.fillText(sym, px, py + 0.5);
     }
   }
+
+  // 날씨 연출(비/눈/안개/번개) → 비네트 → 배너 순서. 날씨는 월드 위에,
+  // 배너·커서 같은 UI 는 그 위에 온다.
+  drawWeatherFX(v);
+  drawVignette();
+  drawSeal();
 
   // 계절 전환 배너 — 중앙 대형 오버레이, 마지막 1초간 페이드아웃.
   if (state.seasonBanner) {
@@ -1221,7 +1800,7 @@ function drawMinimap(view) {
   // Fog of war: dim tiles that are not currently visible.
   if (view.vis) {
     const v = view.vis;
-    miniCtx.fillStyle = "rgba(8, 6, 4, 0.55)";
+    miniCtx.fillStyle = "rgba(196,182,150,0.72)";
     // Cheap shading: draw a translucent fog over the whole map, then punch holes for
     // visible tiles. We approximate by sampling every few tiles for speed on big maps.
     miniCtx.fillRect(0, 0, W, H);
@@ -1302,5 +1881,8 @@ if (miniEl) {
 }
 
 // Minimap is drawn each frame from inside draw() via state.drawMinimap.
+// 백그라운드 탭에서는 rAF 가 멈추므로, 테스트/캡처용으로 한 프레임을 강제로
+// 그릴 수 있게 노출해 둔다 (draw 는 자체적으로 다음 rAF 를 예약한다).
+state.renderFrame = draw;
 requestAnimationFrame(draw);
 })();
