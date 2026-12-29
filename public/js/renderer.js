@@ -954,6 +954,66 @@ function drawWeatherFX(v) {
   }
 }
 
+// --- 세력권 담채: 고지도의 "세력도" — 각 세력의 영역을 옅은 채색 wash 로.
+// 가장 가까운 도시의 소유 세력이 그 땅의 주인 (서버의 Voronoi 시야와 같은 논리).
+// 4타일 셀 해상도로 계산해 스무딩 확대 — 담채가 번지듯 퍼진다. 소유권이
+// 바뀔 때만 재계산한다 (도시 id+owner 시그니처 비교).
+const TERR_CELL = 4;
+let terrCanvas = null, terrKey = "";
+function ensureTerritory(v, w, h) {
+  const cities = v.cities || [];
+  let key = "";
+  for (const c of cities) key += c.id + (c.ownerId || "") + ";";
+  key += (state.factions || []).map((f) => f.color).join(",");
+  if (terrKey === key && terrCanvas) return;
+  terrKey = key;
+  const gw = Math.ceil(w / TERR_CELL), gh = Math.ceil(h / TERR_CELL);
+  if (!terrCanvas) terrCanvas = document.createElement("canvas");
+  terrCanvas.width = gw; terrCanvas.height = gh;
+  const g = terrCanvas.getContext("2d");
+  const img = g.createImageData(gw, gh);
+  const own = new Int16Array(gw * gh).fill(-1);
+  // 셀마다 최근접 도시 탐색. 도시 ~113개 × 셀 ~31k = 수 ms, 소유권 변경 때만.
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const x = gx * TERR_CELL + TERR_CELL / 2, y = gy * TERR_CELL + TERR_CELL / 2;
+      let bd = Infinity, bi = -1;
+      for (let i = 0; i < cities.length; i++) {
+        const c = cities[i];
+        const d = (c.x - x) * (c.x - x) + (c.y - y) * (c.y - y);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      own[gy * gw + gx] = bi >= 0 && cities[bi].ownerId ? bi : -1;
+    }
+  }
+  const rgbCache = new Map();
+  const colorOf = (oid) => {
+    let c = rgbCache.get(oid);
+    if (!c) { c = factionRGB(oid); rgbCache.set(oid, c); }
+    return c;
+  };
+  for (let i = 0; i < gw * gh; i++) {
+    const bi = own[i];
+    if (bi < 0) continue;
+    const oid = cities[bi].ownerId;
+    const [r, gc, b] = colorOf(oid);
+    // 다른 세력(또는 중립)과 맞닿은 셀은 짙게 → 업스케일되며 국경선 띠가 된다.
+    const gx = i % gw, gy = (i / gw) | 0;
+    let border = false;
+    const ownerAt = (xx, yy) => {
+      if (xx < 0 || yy < 0 || xx >= gw || yy >= gh) return null;
+      const bj = own[yy * gw + xx];
+      return bj < 0 ? null : cities[bj].ownerId;
+    };
+    if (ownerAt(gx - 1, gy) !== oid || ownerAt(gx + 1, gy) !== oid
+      || ownerAt(gx, gy - 1) !== oid || ownerAt(gx, gy + 1) !== oid) border = true;
+    const pp = i * 4;
+    img.data[pp] = r; img.data[pp + 1] = gc; img.data[pp + 2] = b;
+    img.data[pp + 3] = border ? 68 : 18;
+  }
+  g.putImageData(img, 0, 0);
+}
+
 // --- 종이 결(한지 섬유) 패턴: 한 번 구워 전체 지도 위에 낮은 알파로 반복.
 let grainPattern = null;
 function drawPaperGrain(dx, dy, wPx, hPx) {
@@ -1135,6 +1195,14 @@ function draw() {
     ctx.globalAlpha = 1;
   }
 
+  // 세력권 담채 — 지형 위, 안개 아래. 누가 어디를 다스리는지 지도가 말해 준다.
+  ensureTerritory(v, w, h);
+  if (terrCanvas) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "low";
+    ctx.drawImage(terrCanvas, dx, dy, wPx, hPx);
+  }
+
   // 계절 분위기 틴트 — subtle full-screen wash (가을 황금빛, 겨울 청백, 여름 양광).
   if (v.season) {
     const tints = [null, "rgba(255,235,150,0.05)", "rgba(215,130,40,0.08)", "rgba(150,172,215,0.13)"];
@@ -1250,35 +1318,49 @@ function draw() {
     ctx.lineWidth = c.isCapital ? 2 : 1.3;
     ctx.strokeRect(s.x - cw, s.y - cw, cw * 2, cw * 2);
 
-    // Central keep (palace roof for capitals)
+    // Central keep — 처마 끝이 들린 기와지붕 전각. 수도는 2단 지붕 궁궐에
+    // 세력색 용마루. "사각형 탑"이던 중심 건물이 동양 전각으로 읽힌다.
     const kw = cw * 0.55, kh = cw * 0.7;
-    ctx.fillStyle = "rgba(92,82,66,0.95)";
-    ctx.fillRect(s.x - kw / 2, s.y - kh / 2, kw, kh);
-    if (c.isCapital) {
-      // Palace: tiered roof in faction color tint
-      const [pr, pg, pb] = factionRGB(c.ownerId);
-      ctx.fillStyle = `rgba(${pr},${pg},${pb},0.55)`;
+    const eave = (cy0, rw, rh, fill) => {
+      ctx.fillStyle = fill;
       ctx.beginPath();
-      ctx.moveTo(s.x - kw * 0.75, s.y - kh / 2);
-      ctx.lineTo(s.x, s.y - kh * 0.95);
-      ctx.lineTo(s.x + kw * 0.75, s.y - kh / 2);
+      ctx.moveTo(s.x - rw, cy0);
+      ctx.quadraticCurveTo(s.x - rw * 0.5, cy0 - rh * 0.3, s.x - rw * 0.28, cy0 - rh);
+      ctx.lineTo(s.x + rw * 0.28, cy0 - rh);
+      ctx.quadraticCurveTo(s.x + rw * 0.5, cy0 - rh * 0.3, s.x + rw, cy0);
+      ctx.quadraticCurveTo(s.x, cy0 + rh * 0.28, s.x - rw, cy0);
       ctx.closePath();
       ctx.fill();
+    };
+    // 몸체(벽)
+    ctx.fillStyle = "rgba(188,172,142,0.95)";
+    ctx.fillRect(s.x - kw * 0.42, s.y - kh * 0.08, kw * 0.84, kh * 0.52);
+    ctx.strokeStyle = "rgba(70,58,42,0.7)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(s.x - kw * 0.42, s.y - kh * 0.08, kw * 0.84, kh * 0.52);
+    // 기와지붕 (수도는 2단 + 세력색 상단)
+    eave(s.y - kh * 0.05, kw * 0.78, kh * 0.36, "rgba(66,68,80,0.96)");
+    if (c.isCapital) {
+      const [pr, pg, pb] = factionRGB(c.ownerId);
+      ctx.fillStyle = "rgba(188,172,142,0.95)";
+      ctx.fillRect(s.x - kw * 0.26, s.y - kh * 0.62, kw * 0.52, kh * 0.26);
+      eave(s.y - kh * 0.58, kw * 0.52, kh * 0.3, `rgba(${Math.min(255, pr + 30)},${pg},${pb},0.85)`);
     }
     // Door
-    ctx.fillStyle = "#1a0f06";
-    ctx.fillRect(s.x - kw * 0.18, s.y + kh * 0.15, kw * 0.36, kh * 0.35);
+    ctx.fillStyle = "#2a1c10";
+    ctx.fillRect(s.x - kw * 0.12, s.y + kh * 0.18, kw * 0.24, kh * 0.26);
 
     // Flag at top of keep
     const flagH = cw * 0.55;
     const flagW = cw * 0.45;
     ctx.fillStyle = "#2a1f14";
-    ctx.fillRect(s.x - 1, s.y - kh / 2 - flagH * 0.9, 2, flagH);
+    ctx.fillRect(s.x - 1, s.y - kh * (c.isCapital ? 0.88 : 0.45) - flagH * 0.9, 2, flagH);
+    const poleTop = s.y - kh * (c.isCapital ? 0.88 : 0.45) - flagH * 0.9;
     ctx.fillStyle = c.ownerId ? factionColor(c.ownerId) : "#888";
     ctx.beginPath();
-    ctx.moveTo(s.x + 1, s.y - kh / 2 - flagH * 0.9);
-    ctx.lineTo(s.x + 1 + flagW, s.y - kh / 2 - flagH * 0.72);
-    ctx.lineTo(s.x + 1, s.y - kh / 2 - flagH * 0.55);
+    ctx.moveTo(s.x + 1, poleTop);
+    ctx.lineTo(s.x + 1 + flagW, poleTop + flagH * 0.18);
+    ctx.lineTo(s.x + 1, poleTop + flagH * 0.35);
     ctx.closePath();
     ctx.fill();
     ctx.strokeStyle = "rgba(0,0,0,0.65)";
@@ -1291,7 +1373,7 @@ function draw() {
       ctx.font = "bold " + Math.max(10, Math.min(14, z * 0.7)) + "px sans-serif";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
-      ctx.fillText("★", s.x + flagW + 4, s.y - kh / 2 - flagH * 0.75);
+      ctx.fillText("★", s.x + flagW + 4, poleTop + flagH * 0.15);
     }
 
     // Name label
@@ -1503,6 +1585,12 @@ function draw() {
           ctx.fillRect(Math.floor(ts.x - z / 2), Math.floor(ts.y - z / 2), Math.ceil(z) + 1, Math.ceil(z) + 1);
         }
       }
+      // 먹 테두리 — 종이 지도 위 군세 표식처럼 또렷하게.
+      ctx.strokeStyle = "rgba(42,32,20,0.5)";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cs.x, cs.y, (r + 0.35) * z, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
     // === 전투 현장 마커: 줌 레벨과 무관하게 잘 보이는 ⚔ + 연기 기둥 ===
@@ -1745,6 +1833,8 @@ state.socket && state.socket.on && state.socket.on("game:start", () => {
   chunkCache.clear();
   miniBakedKey = null;
   miniBaked = null;
+  terrKey = "";
+  terrCanvas = null;
 });
 
 // --- Minimap ---
