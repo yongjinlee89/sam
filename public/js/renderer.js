@@ -176,6 +176,10 @@ function ensureBaseCanvas(view) {
   chunkCache.clear();
 }
 
+// 3D 렌더러(renderer3d.js)는 이 2D 채색 결과물을 지형 텍스처로 그대로 입는다 —
+// "먹으로 그린 지도가 입체로 일어선다"는 컨셉의 핵심 연결부.
+state.__getBaseCanvas = (view) => { ensureBaseCanvas(view); return baseCanvas; };
+
 // --- Detail chunk: 32×32 tiles at 11px/tile, rendered with the full art pass ---
 function buildChunk(map, cxi, cyi) {
   const z = TILE_DETAIL_Z;
@@ -790,7 +794,9 @@ function ensureFogCanvas(v, w, h) {
     d[i * 4 + 3] = vv === 2 ? 0 : vv === 1 ? 118 + (fogMottle[i] >> 1) : 232 + (fogMottle[i] >> 2);
   }
   fogCtx.putImageData(fogImg, 0, 0);
+  state.__fogVersion = (state.__fogVersion || 0) + 1;
 }
+state.__getFogCanvas = (v, w, h) => { ensureFogCanvas(v, w, h); return fogCanvas; };
 
 // --- 날씨 연출 -------------------------------------------------------------
 // 서버의 오늘 날씨(view.weather.kind)를 화면 공간 파티클과 틴트로 보여준다.
@@ -1012,7 +1018,9 @@ function ensureTerritory(v, w, h) {
     img.data[pp + 3] = border ? 68 : 18;
   }
   g.putImageData(img, 0, 0);
+  state.__terrVersion = (state.__terrVersion || 0) + 1;
 }
+state.__getTerrCanvas = (v, w, h) => { ensureTerritory(v, w, h); return terrCanvas; };
 
 // --- 종이 결(한지 섬유) 패턴: 한 번 구워 전체 지도 위에 낮은 알파로 반복.
 let grainPattern = null;
@@ -1118,19 +1126,25 @@ function draw() {
   const wPx = w * z, hPx = h * z;
   const dx = Math.round(center.x - wPx / 2);
   const dy = Math.round(center.y - hPx / 2);
-  // 지도 바깥 = 두루마리가 놓인 책상. 어두운 목재 톤이 종이를 띄워 준다.
-  ctx.fillStyle = "#171109";
-  ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+  // 3D 모드에서는 지형·안개·세력권·성곽·부대 몸체를 WebGL(renderer3d.js)이
+  // 그리고, 이 2D 캔버스는 투명한 오버레이(라벨·깃발·전투 연출·날씨)만 맡는다.
+  const flat = !state.use3D;
 
-  // Base layer: whole map at low res — covers zoomed-out views and chunk gaps.
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "low";
-  ctx.drawImage(baseCanvas, dx, dy, wPx, hPx);
+  if (flat) {
+    // 지도 바깥 = 두루마리가 놓인 책상. 어두운 목재 톤이 종이를 띄워 준다.
+    ctx.fillStyle = "#171109";
+    ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
+    // Base layer: whole map at low res — covers zoomed-out views and chunk gaps.
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "low";
+    ctx.drawImage(baseCanvas, dx, dy, wPx, hPx);
+  }
 
   // Detail overlay: when zoomed in enough to appreciate it, draw the visible
   // 32-tile chunks at full art detail. Chunks build lazily (budgeted per frame)
   // and evict LRU so memory stays bounded on the ×5 map.
-  if (z >= 4.5) {
+  if (flat && z >= 4.5) {
     const tl0 = screenToTile(0, 0);
     const br0 = screenToTile(window.innerWidth, window.innerHeight);
     const cx0 = Math.max(0, Math.floor((tl0.x - 1) / CHUNK));
@@ -1166,7 +1180,7 @@ function draw() {
   // 물 반짝임: 보이는 물 타일 위에서 천천히 명멸하는 글린트. 타일 좌표 해시로
   // 위치·위상이 결정되므로 프레임 간 연속적이고(팝핑 없음), 격자 스트라이드
   // 샘플링이라 줌인 상태에서만 수천 번 미만의 조회로 끝난다.
-  if (z >= 5) {
+  if (flat && z >= 5) {
     const tl2 = screenToTile(0, 0);
     const br2 = screenToTile(window.innerWidth, window.innerHeight);
     const gx0 = Math.max(0, Math.floor(tl2.x)), gy0 = Math.max(0, Math.floor(tl2.y));
@@ -1197,7 +1211,7 @@ function draw() {
 
   // 세력권 담채 — 지형 위, 안개 아래. 누가 어디를 다스리는지 지도가 말해 준다.
   ensureTerritory(v, w, h);
-  if (terrCanvas) {
+  if (flat && terrCanvas) {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "low";
     ctx.drawImage(terrCanvas, dx, dy, wPx, hPx);
@@ -1218,15 +1232,17 @@ function draw() {
   // 번지고(그래픽), 예전의 "보이는 타일마다 fillRect" 루프도 사라진다(성능).
   // vis 는 스냅샷마다 새 Uint8Array 로 교체되므로 참조 비교만으로 재굽기를 감지.
   ensureFogCanvas(v, w, h);
-  if (fogCanvas) {
+  if (flat && fogCanvas) {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "low";
     ctx.drawImage(fogCanvas, dx, dy, wPx, hPx);
   }
 
-  // 종이 결은 지형과 안개(빈 종이) 모두를 덮는다 — 전부 같은 한지 위다.
-  drawPaperGrain(dx, dy, wPx, hPx);
-  drawScrollFrame(dx, dy, wPx, hPx);
+  if (flat) {
+    // 종이 결은 지형과 안개(빈 종이) 모두를 덮는다 — 전부 같은 한지 위다.
+    drawPaperGrain(dx, dy, wPx, hPx);
+    drawScrollFrame(dx, dy, wPx, hPx);
+  }
 
   // Cities: walled compound with corner towers, gates, moat, interior quarter +
   // flag + name + (siege progress bar if capturing). 2026-05: heavy detail pass.
@@ -1238,6 +1254,7 @@ function draw() {
     const wallExtra = walls ? 0.4 + walls * 0.20 : 0;
     const cw = (compoundR + wallExtra) * z;
 
+    if (flat) {
     // Compound shadow — 종이 위라 그림자는 연하게.
     ctx.fillStyle = "rgba(60,45,25,0.20)";
     ctx.beginPath();
@@ -1375,6 +1392,7 @@ function draw() {
       ctx.textBaseline = "middle";
       ctx.fillText("★", s.x + flagW + 4, poleTop + flagH * 0.15);
     }
+    } // flat (성곽/전각/깃발 — 3D 는 WebGL 쪽 모델이 담당)
 
     // Name label
     const lbl = c.name + (c.population ? " (" + c.population + ")" : "");
@@ -1493,7 +1511,7 @@ function draw() {
     }
     const cs = tileToScreen(hx, hy);
 
-    if (!onCity) {
+    if (flat && !onCity) {
       // Soft drop shadow.
       ctx.fillStyle = "rgba(0,0,0,0.30)";
       ctx.beginPath();
@@ -1506,7 +1524,8 @@ function draw() {
     // marks for cavalry, jitter + clash sparks in combat. Budgeted per frame;
     // beyond budget (or zoomed out) falls back to the cheap aggregate shapes.
     const wantCrowd = z >= 5 && crowdDots < CROWD_BUDGET;
-    if (onCity) {
+    if (!flat || onCity) {
+      // 3D: 부대 몸체는 WebGL 쪽 말뚝/군기둥이 담당.
       // 도시 수비대: 성곽을 가리지 않도록 몸체 생략. 성벽 위에 주둔 표식만.
     } else if (wantCrowd) {
       crowdDots += drawCrowd(ctx, v, a, hx, hy, r, z, isMine, fr, fg, fb, moving, w, h);
