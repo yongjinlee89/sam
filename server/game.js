@@ -1463,7 +1463,8 @@ function ensureVoronoi(game) {
 //
 // 규칙:
 //   - 항상 보냄: 스칼라(day/simTime/…), vis, empire  — 매 틱 변한다
-//   - 바뀔 때만: factions, supplyNodes, spies, diplo, weather, season, ambushes
+//   - 바뀔 때만: factions, supplyNodes, spies, weather, season, ambushes
+//   - diplo: 델타에서는 diploD 로 바뀐 필드와 바뀐 세력만 (키프레임은 diplo 전체)
 //   - 개체 단위 델타: armies(필드 단위), cities(필드 단위), supplyLines
 //   - events: 아직 안 보낸 것만 (게다가 남의 세력 전령은 애초에 빼고 보낸다)
 //   - KEYFRAME_MS(실시간)마다 full 재동기화 — 클라이언트의 낙관적 업데이트가
@@ -1475,7 +1476,7 @@ const KEYFRAME_MS = 60 * 1000;
 // 항상 실어 보내는 값들. 전부 스칼라라 크기가 무시할 수준이다.
 const ALWAYS_KEYS = ["you", "day", "simTime", "speed", "won", "youEliminated"];
 // 통째로 비교해서 바뀌었을 때만 보내는 섹션.
-const SECTION_KEYS = ["factions", "supplyNodes", "spies", "diplo", "weather", "season", "ambushes"];
+const SECTION_KEYS = ["factions", "supplyNodes", "spies", "weather", "season", "ambushes"];
 
 // 구조 비교. 참조가 같거나 내용이 같으면 true. 새로 만든 객체를 비교하므로
 // 할당 없이 재귀 비교하는 편이 JSON.stringify 보다 싸다.
@@ -1506,6 +1507,25 @@ function entityDelta(cache, id, obj, idKey) {
     if (!out) { out = {}; out[idKey] = id; }
     out[k] = obj[k];
   }
+  return out;
+}
+
+// 외교: 국력 숫자가 자주 바뀌는데 이름·색·상태까지 전 세력을 다시 보내면
+// 후반 트래픽의 대부분이 된다. 바뀐 세력의 바뀐 필드만 추린다.
+function diploDelta(prev, cur) {
+  let out = null;
+  for (const k of Object.keys(cur)) {
+    if (k === "rels" || sameVal(cur[k], prev[k])) continue;
+    if (!out) out = {};
+    out[k] = cur[k];
+  }
+  const old = new Map(prev.rels.map((r) => [r.id, r]));
+  const rels = [];
+  for (const r of cur.rels) {
+    const d = entityDelta(old, r.id, r, "id");
+    if (d) rels.push(d);
+  }
+  if (rels.length) { if (!out) out = {}; out.rels = rels; }
   return out;
 }
 
@@ -1570,6 +1590,7 @@ function diffView(game, playerId, view, isFirst) {
     for (const k of SECTION_KEYS) w.sections[k] = view[k];
     w.sections.stratagems = view.stratagems;
     w.sections.empire = view.empire;
+    w.sections.diplo = view.diplo;
     w.vis = view.vis;
     for (const a of view.armies) w.armies.set(a.id, a);
     for (const c of view.cities) w.cities.set(c.id, c);
@@ -1617,6 +1638,10 @@ function diffView(game, playerId, view, isFirst) {
       changed = true;
     }
   }
+
+  const dip = diploDelta(w.sections.diplo, view.diplo);
+  if (dip) { out.diploD = dip; changed = true; }
+  w.sections.diplo = view.diplo;
 
   // 부대: 필드 단위 델타 + 사라진 부대 목록.
   const armyDeltas = [];

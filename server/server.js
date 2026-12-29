@@ -244,7 +244,9 @@ function startGame(room) {
     if (now - lastSent >= SNAPSHOT_MS - 5) {
       lastSent = now;
       for (const p of room.players) {
-        if (!p.socketId) continue;
+        // 화면을 가린 사람에게는 보내지 않는다. 델타 기준점은 그대로 두므로
+        // 돌아오면 다음 틱에 그동안 바뀐 것을 한 번에 받는다.
+        if (!p.socketId || p.away) continue;
         const sock = io.sockets.sockets.get(p.socketId);
         if (!sock) continue;
         // viewFor 는 델타를 돌려주고, 바뀐 게 없으면 null 이다 — 일시정지 중이거나
@@ -445,6 +447,12 @@ io.on("connection", (socket) => {
     if (typeof ack === "function") ack(res || { ok: true });
   });
 
+  // 탭이 가려졌는지 알려준다. 게임은 계속 돌고, 화면 갱신만 멈춘다.
+  socket.on("game:away", (payload) => {
+    const ctx = contextOf(socket);
+    if (ctx) ctx.player.away = !!(payload && payload.away);
+  });
+
   socket.on("game:speed", ({ speed }) => {
     const roomId = socketRoom.get(socket.id);
     const room = roomId ? rooms.get(roomId) : null;
@@ -471,6 +479,7 @@ io.on("connection", (socket) => {
     }
     player.socketId = socket.id;
     player.disconnected = false;
+    player.away = false; // 아직 가려져 있으면 클라이언트가 바로 다시 알려준다
     socketRoom.set(socket.id, roomId);
     socket.leave("lobby");
     socket.join(roomId);

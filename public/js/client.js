@@ -6,12 +6,24 @@ const state = window.SAM;
 // Auto-reconnect with retry — Socket.IO defaults already do this but make it
 // explicit so mobile screen-off / network-blip recoveries are predictable.
 state.socket = io({
+  // 처음부터 웹소켓으로 붙는다. 롱폴링은 메시지마다 HTTP 헤더가 붙어 무겁다.
+  transports: ["websocket"],
   reconnection: true,
   reconnectionDelay: 800,
   reconnectionDelayMax: 4000,
   reconnectionAttempts: Infinity,
   timeout: 25000,
 });
+// 웹소켓이 막힌 네트워크(일부 회사망)에서만 롱폴링으로 물러선다.
+let everConnected = false, connectFails = 0;
+state.socket.on("connect_error", () => {
+  if (!everConnected && ++connectFails === 2) state.socket.io.opts.transports = ["polling", "websocket"];
+});
+// 화면을 가리면 갱신을 멈춰 데이터를 아낀다. 돌아오면 놓친 것을 한 번에 받는다.
+function reportAway() {
+  if (state.socket.connected) state.socket.emit("game:away", { away: document.hidden });
+}
+document.addEventListener("visibilitychange", reportAway);
 state.playerId = null;
 state.roomId = null;
 
@@ -36,6 +48,7 @@ state.lastMyArmies = [];
 
 // Lobby + reconnection resume
 state.socket.on("connect", () => {
+  everConnected = true;
   // Persist name in localStorage
   const saved = localStorage.getItem("sam.name");
   if (saved) document.getElementById("name").value = saved;
@@ -50,6 +63,7 @@ state.socket.on("connect", () => {
         state.playerId = sess.playerId;
         state.roomId = sess.roomId;
         // Server will push room:state and (if game active) game:start + game:state.
+        if (document.hidden) reportAway();
       } else {
         // Stale session — drop it so the user lands in lobby cleanly.
         forgetSession();
@@ -175,6 +189,13 @@ function mergeSnapshot(msg) {
     if (k === "events") { v.events = (v.events || []).concat(msg.events).slice(-60); continue; }
     // empire 는 필드 단위 델타 — 통째로 덮으면 안 온 필드(장수 명단 등)가 사라진다.
     if (k === "empire" && v.empire && msg.empire) { Object.assign(v.empire, msg.empire); continue; }
+    // 외교 델타 — 바뀐 세력의 바뀐 필드만 온다.
+    if (k === "diploD") {
+      const { rels, ...rest } = msg.diploD;
+      Object.assign(v.diplo, rest);
+      if (rels) mergeById(v.diplo.rels, rels, "id");
+      continue;
+    }
     // map 은 키프레임에서 {width,height} 만 오므로 통째로 덮으면 타일을 잃는다.
     if (k === "map") { v.map = Object.assign(v.map || {}, msg.map); continue; }
     v[k] = msg[k];
