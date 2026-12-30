@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#1a1410" />
 <title>삼국 황제 시뮬레이션</title>
-<link rel="stylesheet" href="/css/style.css?v=20261229" />
+<link rel="stylesheet" href="/css/style.css?v=20261231" />
 </head>
 <body>
 
@@ -16,14 +16,21 @@
     <h1>삼국 시뮬레이션 <span style="font-size:13px; color:#d9a83a; vertical-align:middle">대륙확장판 v2</span></h1>
     <p class="muted">황제는 큰 그림을, 군사는 알아서.</p>
     <p class="muted small" style="color:#9a8868">
-      ✦ 5배 대륙 · 장수 40인 등용 · 계절 순환 · 협공/돌격/추격 전투 · 군중 묘사 · 농지/관청
+      ✦ 진형(어린·학익·장사·방원) · 측면/배후 공격 · 후방 보급 · 매복·급습 · 3D 전장 · 전국/전투 2모드
     </p>
 
     <label>지휘관 이름</label>
     <input type="text" id="name" maxlength="16" placeholder="예: 조조" />
 
-    <label>AI 세력 수 (1 – 10)</label>
+    <label>게임 모드</label>
     <div class="ord-row">
+      <button class="mode active" data-mode="campaign">🗺 전국 — 천하통일</button>
+      <button class="mode" data-mode="battle">⚔ 전투 — 1대1 회전</button>
+    </div>
+    <p class="muted small" id="modeHint">전국: 대륙 전체에서 내정·외교·정복으로 천하를 통일합니다.</p>
+
+    <label id="aiCountLabel">AI 세력 수 (1 – 10)</label>
+    <div class="ord-row" id="aiCountRow">
       <button id="btnAiMinus" class="ghost" style="flex:0 0 44px">−</button>
       <div id="aiCountDisplay" style="flex:1; text-align:center; padding:8px; background:#0e0a08; border:1px solid #3a2a1c; border-radius:6px; font-size:18px; font-weight:700; color:#e9c779;">2</div>
       <button id="btnAiPlus" class="ghost" style="flex:0 0 44px">+</button>
@@ -45,7 +52,7 @@
       <button id="btnCreate">방 만들기 (멀티)</button>
       <button id="btnRefresh" class="ghost">새로고침</button>
     </div>
-    <p class="muted small">멀티: 최대 5인 + AI. 방장이 AI/난이도를 정합니다.</p>
+    <p class="muted small" id="multiHint">멀티: 최대 5인 + AI. 방장이 AI/난이도를 정합니다.</p>
 
     <h3>대기 중인 방</h3>
     <div id="rooms"></div>
@@ -117,6 +124,16 @@
         <button data-order="merge">합병</button>
         <button data-order="spy">세작(50G)</button>
       </div>
+      <div class="group-label" style="margin-top:8px">진형 <span id="formState" class="muted small"></span></div>
+      <div class="ord-row">
+        <button data-form="eorin">魚 어린진</button>
+        <button data-form="hakik">鶴 학익진</button>
+      </div>
+      <div class="ord-row">
+        <button data-form="jangsa">蛇 장사진</button>
+        <button data-form="bangwon">圓 방원진</button>
+      </div>
+      <div id="formHint" class="muted small"></div>
       <div class="group-label" style="margin-top:8px">계략 <span id="stratState" class="muted small"></span></div>
       <div class="ord-row">
         <button data-strat="fire">🔥 화공</button>
@@ -310,7 +327,7 @@
   <div id="toast" class="hidden"></div>
 
   <div id="hud-bottom">
-    <div id="hint" class="muted small">도시/유닛 클릭. 빈 곳 더블 클릭으로 이동. 두 손가락으로 확대/축소.</div>
+    <div id="hint" class="muted small">좌클릭 선택 · 우클릭 이동/공격 · 휠 확대 · Q/E 시점 회전 (터치: 탭 선택, 더블탭 이동, 두 손가락 확대)</div>
   </div>
 
   <div id="winOverlay" class="overlay hidden">
@@ -322,12 +339,13 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/js/client.js?v=20261229"></script>
+<script src="/js/client.js?v=20261231"></script>
 <script src="/vendor/three.min.js"></script>
-<script src="/js/renderer.js?v=20261229"></script>
-<script src="/js/renderer3d.js?v=20261229"></script>
-<script src="/js/input.js?v=20261229"></script>
-<script src="/js/voice.js?v=20261229"></script>
-<script src="/js/ui.js?v=20261229"></script>
+<script src="/js/renderer.js?v=20261231"></script>
+<script src="/js/models3d.js?v=20261231"></script>
+<script src="/js/renderer3d.js?v=20261231"></script>
+<script src="/js/input.js?v=20261231"></script>
+<script src="/js/voice.js?v=20261231"></script>
+<script src="/js/ui.js?v=20261231"></script>
 </body>
 </html>

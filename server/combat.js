@@ -1,6 +1,8 @@
 "use strict";
 
 const { tileAt } = require("./map");
+const formationMod = require("./formation");
+const { isGorge } = require("./battle");
 
 // Realistic-ish combat simulation:
 // - Two armies in adjacent tiles engage, exchanging casualties per tick.
@@ -117,6 +119,10 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
 
   const matchup = unitTypeAdvantage(att.type, def.type);
 
+  // 진형 & 방향 (2026-12 전투 개편): 공격이 수비의 정면/측면/배후 어디로
+  // 들어오는지에 따라 수비력이 갈린다. 장사진 측면을 잡으면 학살이 된다.
+  const form = formationMod.combatMods(att, def, game ? game.simTime : 0);
+
   // Baseline fort bonus per level — 0.10 → 0.12 (still meaningful, less harsh).
   let fortBonus = def.fortLevel ? 1.0 + 0.12 * def.fortLevel : 1.0;
 
@@ -163,7 +169,8 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
     * atkTile.attackMod
     * matchup
     * overExtend
-    * attGenMul;
+    * attGenMul
+    * form.atkMul;
 
   const defBase = def.strength
     * defStance.def
@@ -175,15 +182,19 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
     * fortBonus
     * cityDefMul
     * defGenMul
+    * form.defMul
     * (1 / Math.max(0.5, matchup));
 
   // Footprint-based frontage: smaller side caps the front. Attacker rotates fresh men
   // through (effective engaged scales with attacker size, capped by 2x defender frontage).
-  const rA = tileFootprint(att.strength);
-  const rB = tileFootprint(def.strength);
-  const baseFront = Math.max(40, Math.min(rA, rB) * 700);
+  // 진형이 전면 폭을 바꾼다: 학익진은 넓게 펼치고(×1.5), 장사진은 좁다(×0.45).
+  const rA = tileFootprint(att.strength) * form.attFrontMul;
+  const rB = tileFootprint(def.strength) * form.defFrontMul;
+  // 협곡: 전열이 좁아 양측 모두 일부만 싸운다. 대군의 우위(포위 가담분)도 사라진다.
+  const gorge = !!(game && game.battle && isGorge(map, def.x, def.y));
+  const baseFront = Math.max(40, Math.min(rA, rB) * 700) * (gorge ? 0.65 : 1);
   const defEng = Math.min(def.strength, baseFront);
-  const attEng = Math.min(att.strength, Math.max(baseFront, Math.min(rA * 700, baseFront * 2)));
+  const attEng = Math.min(att.strength, Math.max(baseFront, Math.min(rA * 700, baseFront * (gorge ? 1 : 2))));
 
   const attPerMan = attBase / Math.max(1, att.strength);
   const defPerMan = defBase / Math.max(1, def.strength);
@@ -193,7 +204,8 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   // campaign-length engagement. Fatigue caps at 100 within ~80 sec which
   // shaves another 35% off the kill rate for the second half, so the tail
   // of a battle drags even more (matches "armies bled out over weeks").
-  const baseRate = 0.0015;
+  // 전투 모드(game.combatRateMul=3)는 한 판이 수 분 안에 결판나도록 사상 속도를 올린다.
+  const baseRate = 0.0015 * ((game && game.combatRateMul) || 1);
   // Defender takes losses in proportion to attackers engaged (more attackers = more pressure).
   // Attacker takes losses in proportion to defenders engaged (limited by frontage).
   const noiseFactor = 0.85 + Math.random() * 0.3;
@@ -217,8 +229,12 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   // hardest on the charge (lance impact), infantry gets a modest first-clash
   // edge. After the charge window, melee settles into the grind rates.
   if (o.attackerEngageAge != null && o.attackerEngageAge < 8) {
-    defLoss *= att.type === "cavalry" ? 1.35 : 1.10;
+    defLoss *= (att.type === "cavalry" ? 1.35 : 1.10) * form.chargeMul;
   }
+
+  // 측면/배후 피격은 피해에 더해 사기를 직접 갉아먹는다 — 전열이 흔들린다.
+  if (form.sector === "flank") def.morale = Math.max(0, def.morale - 0.035 * dtSec);
+  else if (form.sector === "rear") def.morale = Math.max(0, def.morale - 0.08 * dtSec);
 
   // Pursuit: broken or retreating defenders are easy prey. Cavalry excels at
   // running down routers (×1.5); infantry can only harry (×1.15). This is what
@@ -262,7 +278,7 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   att._lastCombatT = (att._lastCombatT || 0);
   def._lastCombatT = (def._lastCombatT || 0);
 
-  return { attLoss, defLoss, attBase, defBase, attEng, defEng };
+  return { attLoss, defLoss, attBase, defBase, attEng, defEng, sector: form.sector };
 }
 
 module.exports = {

@@ -86,13 +86,28 @@ function updateUI() {
   const sp = v.speed;
   let spLabel = "⏸";
   if (sp > 0) {
-    const rel = sp / 10;
+    const rel = sp / (v.mode === "battle" ? 2 : 10);
     spLabel = `▶ ${Number.isInteger(rel) ? rel : rel.toFixed(1)}x`;
   }
   $("hudSpeed").textContent = spLabel;
   document.querySelectorAll(".speed").forEach((b) => {
-    b.classList.toggle("active", parseFloat(b.dataset.speed) === v.speed);
+    b.classList.toggle("active",
+      Math.abs(parseFloat(b.dataset.speed) * (v.mode === "battle" ? 0.2 : 1) - v.speed) < 1e-6);
   });
+
+  // 전투 모드 HUD: 내정·외교를 숨기고 명령 이름을 전술 용어로 바꾼다 (모드가 바뀔 때 1회).
+  if (state._hudMode !== v.mode) {
+    state._hudMode = v.mode;
+    const battle = v.mode === "battle";
+    for (const id of ["btnEmpire", "btnDiplo", "hudFood", "hudManpower"]) {
+      const el = $(id); if (el) el.style.display = battle ? "none" : "";
+    }
+    const spyBtn = document.querySelector('#orders button[data-order="spy"]');
+    if (spyBtn) spyBtn.textContent = battle ? "척후(30G)" : "세작(50G)";
+    const buildBtn = document.querySelector('#orders button[data-order="build"]');
+    if (buildBtn) buildBtn.textContent = battle ? "진 치기" : "보루 건설";
+    if (battle && state.toast) state.toast("전투 개시 — 적 본영을 함락하거나 적군을 전멸시켜라");
+  }
 
   if (v.empire) {
     const rate = (n) => {
@@ -100,7 +115,7 @@ function updateUI() {
       const sign = n > 0 ? "+" : (n < 0 ? "−" : "");
       return ` (${sign}${fmtN(Math.abs(n))}/d)`;
     };
-    $("hudGold").textContent = "💰 " + fmtN(v.empire.gold) + rate(v.empire.goldPerDay);
+    $("hudGold").textContent = "💰 " + fmtN(v.empire.gold) + (v.mode === "battle" ? " 군자금" : rate(v.empire.goldPerDay));
     $("hudFood").textContent = "🌾 " + fmtN(v.empire.food) + rate(v.empire.foodPerDay);
     $("hudManpower").textContent = "⚔ " + fmtN(v.empire.manpower) + rate(v.empire.manpowerPerDay);
   }
@@ -113,14 +128,45 @@ function updateUI() {
   const orders = $("orders");
   const cp = $("cityPanel");
 
-  if (selArmy && selArmy.ownerId === v.you) {
+  // 묶음 선택 (좌드래그 상자): 2개 이상이면 묶음 패널.
+  const groupArmies = (state.selectedGroup || [])
+    .map((id) => v.armies.find((a) => a.id === id && a.ownerId === v.you))
+    .filter(Boolean);
+  const isGroup = groupArmies.length > 1;
+  const formDefs = v.formations || {};
+
+  if (isGroup) {
+    cp.classList.add("hidden");
+    orders.classList.remove("hidden");
+    const total = groupArmies.reduce((s, a) => s + a.strength, 0);
+    const avgMorale = groupArmies.reduce((s, a) => s + a.morale * a.strength, 0) / Math.max(1, total);
+    const rows = groupArmies.slice(0, 8).map((a) => {
+      const fd = formDefs[a.formation];
+      return `<div class="stat"><span class="lbl">${a.name}</span><span class="val">${a.strength.toLocaleString()} · ${fd ? fd.name : "-"}</span></div>`;
+    }).join("");
+    ai.innerHTML = `
+      <div class="name">⚑ 부대 묶음 — ${groupArmies.length}개</div>
+      <div class="sub">총 병력 ${total.toLocaleString()} · 평균 사기 ${Math.round(avgMorale)}</div>
+      ${rows}
+      ${groupArmies.length > 8 ? `<div class="muted small">… 외 ${groupArmies.length - 8}개 부대</div>` : ""}
+      <div class="muted small" style="margin-top:4px">우클릭: 이동/공격 · 진형 버튼은 전체 적용</div>
+    `;
+    document.querySelectorAll('#orders button[data-policy]').forEach((b) => b.classList.remove("active"));
+    const hint = $("armyPolicyHint");
+    if (hint) hint.textContent = "";
+    updateStratButtons(groupArmies[0], v);
+  } else if (selArmy && selArmy.ownerId === v.you) {
     cp.classList.add("hidden");
     orders.classList.remove("hidden");
     const a = selArmy;
     const supply = a.lastSupplyState || { connected: true, interdicted: false, length: 0 };
     const supplyMsg = supply.interdicted
       ? `<span style="color:#ff8866">차단! ${a.supplyDays.toFixed(1)}일분</span>`
-      : (supply.connected ? `연결 (${supply.length}칸)` : `<span style="color:#ffaa00">미연결 ${a.supplyDays.toFixed(1)}일분</span>`);
+      : (supply.connected
+        ? `연결 (${supply.length}칸)` + (supply.frontSupply ? ` <span style="color:#ffaa00" title="보급로가 부대 정면으로 들어옵니다 — 등 뒤에 보급원을 두세요">⚠ 정면 보급 ½</span>` : "")
+        : `<span style="color:#ffaa00">미연결 ${a.supplyDays.toFixed(1)}일분</span>`);
+    const fdef = formDefs[a.formation];
+    const formLine = `<div class="stat"><span class="lbl">진형</span><span class="val">${fdef ? fdef.glyph + " " + fdef.name : "-"}${a.forming ? ' <span style="color:#ffaa00">재정렬 중</span>' : ""}</span></div>`;
     const polTxt = policyLabel(a.policy, v);
     const genLine = a.general
       ? `<div class="sub" style="color:#ffd060">★ ${a.general}${a.gen ? ` (무${a.gen.war} 통${a.gen.lead} 지${a.gen.int})` : ""}</div>`
@@ -135,6 +181,7 @@ function updateUI() {
       ${stat("피로", Math.round(a.fatigue), a.fatigue / 100, "#9c7a4a", true)}
       ${stat("훈련", Math.round(a.training), a.training / 100, "#6b9c5a")}
       <div class="stat"><span class="lbl">군량</span><span class="val">${supplyMsg}</span></div>
+      ${formLine}
       ${a.state === "build" ? `<div class="stat"><span class="lbl">축성</span><span class="val">${Math.round(a.fortBuildProgress * 100)}%</span></div>` : ""}
     `;
     // Highlight current policy button.
@@ -156,14 +203,30 @@ function updateUI() {
   } else {
     cp.classList.add("hidden");
     orders.classList.add("hidden");
-    ai.innerHTML = '<div class="muted small">유닛/도시를 선택하세요. 빈 곳 더블 클릭으로 이동.</div>';
+    ai.innerHTML = '<div class="muted small">좌클릭 선택 · 좌드래그 부대 묶음 · 우클릭 이동/공격 · 우드래그 화면 이동 · Q/E 시점 회전</div>';
   }
 
   // Highlight pending order button
   document.querySelectorAll('#orders button').forEach((b) => {
+    if (b.dataset.form || b.dataset.policy) return; // 각자 전용 로직이 켠다
     if (b.dataset.strat) b.classList.toggle("active", state.pendingOrder === "strat:" + b.dataset.strat);
     else b.classList.toggle("active", state.pendingOrder === b.dataset.order);
   });
+
+  // 진형 버튼: 현재 진형 강조 (묶음은 전원이 같을 때만) + 설명.
+  const formSubjects = isGroup ? groupArmies : (selArmy && selArmy.ownerId === v.you ? [selArmy] : []);
+  document.querySelectorAll('#orders button[data-form]').forEach((b) => {
+    b.classList.toggle("active",
+      formSubjects.length > 0 && formSubjects.every((a) => a.formation === b.dataset.form));
+  });
+  const formHint = $("formHint");
+  if (formHint) {
+    const same = formSubjects.length > 0 && formSubjects.every((a) => a.formation === formSubjects[0].formation);
+    const fd = same ? formDefs[formSubjects[0].formation] : null;
+    formHint.textContent = fd ? fd.desc : (formSubjects.length ? "부대마다 진형이 다릅니다" : "");
+  }
+  const formState = $("formState");
+  if (formState) formState.textContent = formSubjects.some((a) => a.forming) ? "재정렬 중…" : "";
 
   // Events
   const ul = $("events");
@@ -365,43 +428,76 @@ function policyLabel(p, v) {
   return p.kind;
 }
 
-// Order buttons (army)
+// 현재 명령 대상 부대 id 목록: 묶음 선택이 있으면 묶음 전체, 아니면 단일 선택.
+function commandIds() {
+  const v = state.gameView; if (!v) return [];
+  const own = (id) => v.armies.some((a) => a.id === id && a.ownerId === v.you);
+  if (state.selectedGroup && state.selectedGroup.length > 1) return state.selectedGroup.filter(own);
+  if (state.selected && state.selected.kind === "army" && own(state.selected.id)) return [state.selected.id];
+  return [];
+}
+
+// Order buttons (army) — 즉시 명령(수비/축성/후퇴/교란)은 묶음 전체에 적용된다.
 document.querySelectorAll("#orders button[data-order]").forEach((b) => {
   b.onclick = () => {
     const ord = b.dataset.order;
-    if (!state.selected || state.selected.kind !== "army") return;
-    const armyId = state.selected.id;
-    const findArmy = (v) => v.armies.find((a) => a.id === armyId);
+    const ids = commandIds();
+    if (!ids.length) return;
+    const findArmy = (v, armyId) => v.armies.find((a) => a.id === armyId);
     if (ord === "defend") {
-      state.sendOrder({ type: "defend", armyId }, (v) => {
-        const a = findArmy(v); if (!a) return;
-        a.state = a.fortLevel > 0 ? "fortified" : "defend";
-        a.path = []; a.policy = { kind: "manual" };
-      });
+      for (const armyId of ids) {
+        state.sendOrder({ type: "defend", armyId }, (v) => {
+          const a = findArmy(v, armyId); if (!a) return;
+          a.state = a.fortLevel > 0 ? "fortified" : "defend";
+          a.path = []; a.policy = { kind: "manual" };
+        });
+      }
       state.pendingOrder = null;
     } else if (ord === "build") {
-      state.sendOrder({ type: "build", armyId }, (v) => {
-        const a = findArmy(v); if (!a) return;
-        a.state = "build"; a.path = []; a.policy = { kind: "manual" };
-      });
+      for (const armyId of ids) {
+        state.sendOrder({ type: "build", armyId }, (v) => {
+          const a = findArmy(v, armyId); if (!a) return;
+          a.state = "build"; a.path = []; a.policy = { kind: "manual" };
+        });
+      }
       state.pendingOrder = null;
     } else if (ord === "retreat") {
-      state.sendOrder({ type: "retreat", armyId }, (v) => {
-        const a = findArmy(v); if (!a) return;
-        a.state = "retreat"; a.policy = { kind: "manual" };
-      });
+      for (const armyId of ids) {
+        state.sendOrder({ type: "retreat", armyId }, (v) => {
+          const a = findArmy(v, armyId); if (!a) return;
+          a.state = "retreat"; a.policy = { kind: "manual" };
+        });
+      }
       state.pendingOrder = null;
     } else if (ord === "split") {
-      state.sendOrder({ type: "split", armyId, fraction: 0.5 });
+      // 분할은 대표 부대 하나에만.
+      state.sendOrder({ type: "split", armyId: ids[0], fraction: 0.5 });
       state.pendingOrder = null;
     } else if (ord === "skirmish") {
-      state.sendOrder({ type: "stance", armyId, stance: "skirmish" }, (v) => {
-        const a = findArmy(v); if (!a) return;
-        a.state = "skirmish"; a.path = []; a.policy = { kind: "manual" };
-      });
+      for (const armyId of ids) {
+        state.sendOrder({ type: "stance", armyId, stance: "skirmish" }, (v) => {
+          const a = findArmy(v, armyId); if (!a) return;
+          a.state = "skirmish"; a.path = []; a.policy = { kind: "manual" };
+        });
+      }
       state.pendingOrder = null;
     } else {
       state.pendingOrder = state.pendingOrder === ord ? null : ord;
+    }
+    updateUI();
+  };
+});
+
+// 진형 버튼 — 단일/묶음 모두. 전환에는 재정렬 시간이 걸린다(서버가 타이머를 건다).
+document.querySelectorAll("#orders button[data-form]").forEach((b) => {
+  b.onclick = () => {
+    const ids = commandIds();
+    const f = b.dataset.form;
+    for (const armyId of ids) {
+      state.sendOrder({ type: "formation", armyId, formation: f }, (v) => {
+        const a = v.armies.find((x) => x.id === armyId);
+        if (a && a.formation !== f) { a.formation = f; a.forming = true; }
+      });
     }
     updateUI();
   };

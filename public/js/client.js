@@ -85,8 +85,8 @@ state.socket.on("lobby:rooms", (rooms) => {
     div.className = "room";
     div.innerHTML = `
       <div>
-        <div class="meta">${r.id}</div>
-        <div class="muted small">${r.players.map((p) => p.name).join(", ")} (${r.players.length}/2)</div>
+        <div class="meta">${r.mode === "battle" ? "⚔ 전투" : "🗺 전국"} · ${r.id}</div>
+        <div class="muted small">${r.players.map((p) => p.name).join(", ")} (${r.players.length}${r.mode === "battle" ? "/2" : "명"})</div>
       </div>`;
     const btn = document.createElement("button");
     btn.textContent = "참가";
@@ -127,6 +127,7 @@ state.socket.on("game:start", () => {
   state.gameView = null;   // 델타 병합 기준점 초기화 — 새 게임의 full 을 기다린다
   state.cameraInitialized = false;
   state.selected = null;
+  state.selectedGroup = null;
   state.pendingOrder = null;
   state._defeatShown = false;
   state._lastSeasonIdx = undefined;
@@ -265,6 +266,11 @@ state.socket.on("game:state", (msg) => {
       state.camera.x = me.home.x;
       state.camera.y = me.home.y;
     }
+    // 전투 모드는 전술 시점 — 병사 대열이 보이는 거리에서 시작한다.
+    state.camera.yaw = 0;
+    // 오른쪽 정보창에 본영이 가리지 않게 시선을 살짝 옮긴다.
+    if (view.mode === "battle" && window.innerWidth > 900) state.camera.x += 5;
+    if (view.mode === "battle") state.camera.zoom = 30;
   }
   if (view.won) {
     document.getElementById("winText").textContent =
@@ -274,7 +280,8 @@ state.socket.on("game:state", (msg) => {
     // Player has lost their last city — game keeps running for survivors but
     // for this user it's over. Surface the same overlay to take them to lobby.
     state._defeatShown = true;
-    document.getElementById("winText").textContent = "패배 — 모든 성을 잃었습니다";
+    document.getElementById("winText").textContent =
+      view.mode === "battle" ? "패배 — 본영이 함락되거나 전군이 궤멸했습니다" : "패배 — 모든 성을 잃었습니다";
     document.getElementById("winOverlay").classList.remove("hidden");
   }
   window.SAM.updateUI && window.SAM.updateUI();
@@ -294,9 +301,33 @@ function getName() {
   return v;
 }
 
+// 게임 모드: campaign(전국) | battle(1대1 회전).
+state.mode = "campaign";
+const MODE_HINTS = {
+  campaign: "전국: 대륙 전체에서 내정·외교·정복으로 천하를 통일합니다.",
+  battle: "전투: 내정 없이 한 판의 회전(1대1). 정찰하고, 진을 치고, 매복·급습으로 적 본영을 함락하거나 적군을 전멸시키면 승리.",
+};
+function setMode(m) {
+  state.mode = m === "battle" ? "battle" : "campaign";
+  document.querySelectorAll(".mode").forEach((x) => x.classList.toggle("active", x.dataset.mode === state.mode));
+  const battle = state.mode === "battle";
+  const hint = document.getElementById("modeHint");
+  if (hint) hint.textContent = MODE_HINTS[state.mode];
+  const row = document.getElementById("aiCountRow"), lbl = document.getElementById("aiCountLabel");
+  if (row) row.style.display = battle ? "none" : "";
+  if (lbl) lbl.style.display = battle ? "none" : "";
+  const mh = document.getElementById("multiHint");
+  if (mh) mh.textContent = battle
+    ? "멀티: 1대1. 상대가 들어오면 시작하거나, 방장이 AI 를 추가해 겨룹니다."
+    : "멀티: 최대 5인 + AI. 방장이 AI/난이도를 정합니다.";
+  try { localStorage.setItem("sam.mode", state.mode); } catch (e) {}
+}
+document.querySelectorAll(".mode").forEach((b) => { b.onclick = () => setMode(b.dataset.mode); });
+try { setMode(localStorage.getItem("sam.mode") || "campaign"); } catch (e) { setMode("campaign"); }
+
 document.getElementById("btnCreate").onclick = () => {
   state.socket.emit("lobby:create",
-    { name: getName(), difficulty: state.difficulty },
+    { name: getName(), difficulty: state.difficulty, mode: state.mode },
     (res) => {
       if (res?.error) return alert(res.error);
       rememberSession(res.roomId, res.playerId);
@@ -334,7 +365,7 @@ document.querySelectorAll(".diff").forEach((b) => {
 
 document.getElementById("btnSolo").onclick = () => {
   state.socket.emit("lobby:create-solo",
-    { name: getName(), aiCount: state.aiCount, difficulty: state.difficulty },
+    { name: getName(), aiCount: state.aiCount, difficulty: state.difficulty, mode: state.mode },
     (res) => {
       if (res?.error) return alert(res.error);
       rememberSession(res.roomId, res.playerId);
@@ -386,7 +417,9 @@ document.getElementById("btnBackToLobby").onclick = () => {
 
 document.querySelectorAll(".speed").forEach((b) => {
   b.onclick = () => {
-    const sp = parseFloat(b.dataset.speed);
+    // 전투 모드는 전술 템포 — 같은 버튼이 1/5 속도를 뜻한다 (1x = sim 2배속).
+    const battle = state.gameView && state.gameView.mode === "battle";
+    const sp = parseFloat(b.dataset.speed) * (battle ? 0.2 : 1);
     state.socket.emit("game:speed", { speed: sp });
     if (state.gameView) state.gameView.speed = sp;
     if (state.updateUI) state.updateUI();

@@ -84,6 +84,25 @@ function placeArmy(game, ownerId, x, y, opts) {
   return a;
 }
 
+// 모든 도시·기존 부대에서 가장 먼 평지 한 칸(바로 아래 칸도 육지)을 찾는다.
+// 지도가 매번 랜덤이라 고정 좌표에 부대를 놓으면 가끔 제3세력 본거지나 중립
+// 성 옆에 떨어져, 시험하려던 것과 무관한 교전·보급이 끼어든다 (간헐 실패 원인).
+function quietSpot(game) {
+  const m = game.map, LAND = { plain: 1, road: 1, hill: 1, forest: 1 };
+  let best = null, bestD = -1;
+  for (let y = 4; y < m.height - 5; y++) {
+    for (let x = 4; x < m.width - 4; x++) {
+      const t = tileAt(m, x, y), t2 = tileAt(m, x, y + 1);
+      if (!t || !t2 || !LAND[t.id] || !LAND[t2.id]) continue;
+      let d = Infinity;
+      for (const c of game.cities) d = Math.min(d, Math.max(Math.abs(c.x - x), Math.abs(c.y - y)));
+      for (const a of game.armies) if (a.alive) d = Math.min(d, Math.max(Math.abs(a.x - x), Math.abs(a.y - y)));
+      if (d > bestD) { bestD = d; best = { x, y }; }
+    }
+  }
+  return best || { x: 50, y: 50 };
+}
+
 // === 1. 날씨 ================================================================
 console.log("\n=== 날씨 ===");
 {
@@ -169,17 +188,20 @@ console.log("\n=== 날씨 ===");
   check("안개가 시야를 줄인다", visFog < visClear, "clear=" + visClear + " fog=" + visFog);
 
   // 보급 소모: 눈(supplyMul 1.35)이면 하루 소모가 더 크다.
-  function supplyDrain(kind) {
-    const gg = newGame();
-    gg.weather = { kind, daysLeft: 30 };
-    const a = placeArmy(gg, "p1", 60, 40, { state: "march", strength: 2000, supplyDays: 20 });
-    a.path = [];
-    const before = a.supplyDays;
-    while (gg.day < 3) gg.tick(200);
-    return before - a.supplyDays;
+  // 같은 판·같은 자리에서 연달아 잰다 — 판마다 지도가 달라 보급 연결 상태가
+  // 다르면 날씨가 아니라 보급선 차이를 재게 된다.
+  const gS = newGame();
+  const spotS = quietSpot(gS);
+  const aS = placeArmy(gS, "p1", spotS.x, spotS.y, { state: "march", strength: 2000, supplyDays: 20 });
+  aS.path = [];
+  function supplyDrain(kind, untilDay) {
+    gS.weather = { kind, daysLeft: 30 };
+    aS.supplyDays = 20;
+    while (gS.day < untilDay) gS.tick(200);
+    return 20 - aS.supplyDays;
   }
-  const drClear = supplyDrain("clear");
-  const drSnow = supplyDrain("snow");
+  const drClear = supplyDrain("clear", gS.day + 3);
+  const drSnow = supplyDrain("snow", gS.day + 3);
   check("눈이 군량 소모를 늘린다", drSnow > drClear, "clear=" + drClear.toFixed(2) + " snow=" + drSnow.toFixed(2));
 }
 
@@ -395,8 +417,9 @@ console.log("\n=== 외교 ===");
   // 휴전 중에는 전투가 일어나지 않는다.
   {
     const g = newGame();
-    const a = placeArmy(g, "p1", 50, 50, { strength: 5000, state: "attack" });
-    const b = placeArmy(g, "p2", 50, 51, { strength: 5000, state: "defend", id: "b1" });
+    const q1 = quietSpot(g);
+    const a = placeArmy(g, "p1", q1.x, q1.y, { strength: 5000, state: "attack" });
+    const b = placeArmy(g, "p2", q1.x, q1.y + 1, { strength: 5000, state: "defend", id: "b1" });
     for (let i = 0; i < 30; i++) g.tick(200);
     const foughtBefore = a.strength < 5000 || b.strength < 5000;
     check("적대 상태에서는 교전한다", foughtBefore, a.strength + " / " + b.strength);
@@ -404,8 +427,9 @@ console.log("\n=== 외교 ===");
     const g2 = newGame();
     diploMod.propose(g2, "p1", "p2", { kind: "truce" });
     diploMod.respond(g2, "p2", g2.diplo.proposals[0].id, true);
-    const a2 = placeArmy(g2, "p1", 50, 50, { strength: 5000, state: "attack" });
-    const b2 = placeArmy(g2, "p2", 50, 51, { strength: 5000, state: "defend", id: "b2" });
+    const q2 = quietSpot(g2);
+    const a2 = placeArmy(g2, "p1", q2.x, q2.y, { strength: 5000, state: "attack" });
+    const b2 = placeArmy(g2, "p2", q2.x, q2.y + 1, { strength: 5000, state: "defend", id: "b2" });
     for (let i = 0; i < 30; i++) g2.tick(200);
     check("휴전 중에는 교전하지 않는다", a2.strength === 5000 && b2.strength === 5000,
       a2.strength + " / " + b2.strength);
@@ -514,6 +538,129 @@ console.log("\n=== 외교 ===");
     check("조공이 수락률을 높인다", acceptedWith >= acceptedWithout,
       "무조공 " + acceptedWithout + "/40, 조공 " + acceptedWith + "/40");
   }
+}
+
+// === 4. 진형과 방향 =========================================================
+console.log("\n=== 진형 ===");
+{
+  const formMod = require(path.join(__dirname, "..", "server", "formation.js"));
+  const { resolveBattle } = require(path.join(__dirname, "..", "server", "combat.js"));
+  const { applyOrder } = require(path.join(__dirname, "..", "server", "game.js"));
+
+  check("진형 4종 정의", Object.keys(formMod.FORMATIONS).length === 4,
+    Object.keys(formMod.FORMATIONS).join(","));
+
+  // 섹터 판정: 동쪽(facing 0)을 보는 부대 기준.
+  const dref = { x: 10, y: 10, facing: 0 };
+  check("정면 판정", formMod.sectorOf(dref, { x: 14, y: 10 }) === "front");
+  check("측면 판정", formMod.sectorOf(dref, { x: 10, y: 14 }) === "flank");
+  check("배후 판정", formMod.sectorOf(dref, { x: 6, y: 10 }) === "rear");
+
+  // 같은 지도·같은 자리에서 수비 부대의 방향만 바꿔 피해를 비교한다.
+  const g = newGame();
+  function defLossFacing(facing, formation) {
+    return withRandom(0.5, () => {
+      const d = placeArmy(g, "p2", 40, 40, { strength: 4000 });
+      d.formation = formation || "eorin"; d.facing = facing;
+      const a = placeArmy(g, "p1", 42, 40, { strength: 4000, state: "attack" });
+      a.formation = "eorin"; a.facing = Math.PI;
+      const r = resolveBattle(g.map, a, d, 1, null, g, {});
+      g.armies = g.armies.filter((x) => x !== d && x !== a);
+      return r.defLoss;
+    });
+  }
+  const lossFront = defLossFacing(0);          // 공격자를 정면으로 맞는다
+  const lossRear = defLossFacing(Math.PI);     // 등을 보이고 있다
+  check("배후 피격이 정면보다 아프다", lossRear > lossFront * 1.3,
+    "front=" + lossFront.toFixed(2) + " rear=" + lossRear.toFixed(2));
+
+  // 측면전: 장사진의 측면은 방원진의 측면보다 훨씬 약하다.
+  const flankJangsa = defLossFacing(Math.PI / 2, "jangsa");
+  const flankBangwon = defLossFacing(Math.PI / 2, "bangwon");
+  check("장사진 측면이 방원진보다 약하다", flankJangsa > flankBangwon * 1.5,
+    "jangsa=" + flankJangsa.toFixed(2) + " bangwon=" + flankBangwon.toFixed(2));
+
+  // 이동 배수: 장사진 > 어린진 > 방원진, 재정렬 중엔 감속.
+  check("장사진이 가장 빠르다",
+    formMod.moveMulOf({ formation: "jangsa" }, 0) > formMod.moveMulOf({ formation: "eorin" }, 0)
+    && formMod.moveMulOf({ formation: "eorin" }, 0) > formMod.moveMulOf({ formation: "bangwon" }, 0));
+  check("재정렬 중 감속",
+    formMod.moveMulOf({ formation: "jangsa", formingUntil: 5 }, 1)
+    < formMod.moveMulOf({ formation: "jangsa" }, 10));
+
+  // 진형 명령: 유효 키만 받고, 재정렬 타이머가 걸린다.
+  {
+    const gg = newGame();
+    const a = placeArmy(gg, "p1", 30, 30, {});
+    applyOrder(gg, "p1", { type: "formation", armyId: a.id, formation: "hakik" });
+    check("진형 전환 명령", a.formation === "hakik" && a.formingUntil > gg.simTime);
+    const r = applyOrder(gg, "p1", { type: "formation", armyId: a.id, formation: "없는진형" });
+    check("잘못된 진형 거부", a.formation === "hakik" && r && r.ok === false);
+  }
+
+  // 보급 진입 방향: 등 뒤에서 오면 정상, 정면을 넘어오면 패널티.
+  {
+    const army = { x: 10, y: 10, facing: 0 }; // 동쪽을 본다
+    const fromWest = [{ x: 6, y: 10 }, { x: 7, y: 10 }, { x: 8, y: 10 }, { x: 9, y: 10 }, { x: 10, y: 10 }];
+    const fromEast = [{ x: 14, y: 10 }, { x: 13, y: 10 }, { x: 12, y: 10 }, { x: 11, y: 10 }, { x: 10, y: 10 }];
+    check("등 뒤 보급은 정상", formMod.supplyEntrySector(army, fromWest) === "rear");
+    check("정면 보급은 패널티", formMod.supplyEntrySector(army, fromEast) === "front");
+  }
+
+  // 교전 회전: 제한 속도로 위협 쪽으로 돈다 (한 틱에 다 돌지 못한다).
+  {
+    const a = { x: 0, y: 0, facing: 0, formation: "eorin",
+                _threatT: 1, _threatX: -5, _threatY: 0, _threatStr: 100 };
+    formMod.stepFacing(a, 0.5); // 0.5초: 최대 회전 PI/5 * 0.5 = 0.314
+    const turned = Math.abs(a.facing);
+    check("교전 회전은 점진적", turned > 0.2 && turned < Math.PI * 0.5,
+      "turned=" + turned.toFixed(2));
+  }
+}
+
+// === 전투 모드 ==============================================================
+console.log("\n=== 전투 모드 ===");
+{
+  const battleMod = require(path.join(__dirname, "..", "server", "battle.js"));
+  const { TERRAIN } = require(path.join(__dirname, "..", "server", "map.js"));
+  const { applyOrder } = require(path.join(__dirname, "..", "server", "game.js"));
+  const mk = () => createGame({ width: 160, height: 100, mode: "battle", botDifficulty: "normal", factions: [
+    { id: "p1", name: "조조", color: "#d94a3a", isBot: false }, { id: "p2", name: "원소", color: "#3a78d9", isBot: false }] });
+  const g = mk();
+  check("본영 2 + 촌락 3", g.cities.filter((c) => c.isCapital).length === 2 && g.cities.length === 5);
+  check("양측 6부대씩", ["p1", "p2"].every((id) => g.armies.filter((a) => a.ownerId === id).length === 6));
+  check("내정·외교 명령 차단", applyOrder(g, "p1", { type: "empire:tax", rate: 1 }).ok === false);
+
+  // 산을 오르지 않고도 본영·촌락이 모두 이어져야 한다 (협곡/관도가 실제로 뚫려 있는가).
+  let blocked = 0, gorges = 0;
+  for (let s = 0; s < 60; s++) {
+    const { map: m, sites } = battleMod.generateBattlefield(160, 100, s * 7919 + 13);
+    const seen = new Set(), st = [[sites.camps[0].x, sites.camps[0].y]];
+    while (st.length) {
+      const [x, y] = st.pop(), k = y * m.width + x;
+      if (x < 0 || y < 0 || x >= m.width || y >= m.height || seen.has(k)) continue;
+      if (m.tiles[k] === "mountain" || !isFinite(TERRAIN[m.tiles[k]].moveCost)) continue;
+      seen.add(k); st.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+    }
+    if ([sites.camps[1], ...sites.villages].some((c) => !seen.has(c.y * m.width + c.x))) blocked++;
+    for (const k of seen) if (battleMod.isGorge(m, k % m.width, (k / m.width) | 0)) { gorges++; break; }
+  }
+  check("전장 60개 모두 통행 가능", blocked === 0, "막힘 " + blocked);
+  check("전장마다 협곡 존재", gorges === 60, String(gorges));
+
+  // 숲 은신: 멀리서는 안 보이고, 3칸 안이면 드러난다.
+  const wood = findTile(g, "forest"), foe = g.armies.find((a) => a.ownerId === "p2" && a.battleRole !== "guard");
+  const eye = g.armies.find((a) => a.ownerId === "p1" && a.battleRole !== "guard");
+  for (const a of g.armies) if (a.ownerId === "p1") { a.x = 150; a.y = 95; }
+  foe.x = wood.x; foe.y = wood.y; eye.x = wood.x + 5; eye.y = wood.y;
+  check("숲 속 부대는 5칸 밖에서 안 보인다", battleMod.isConcealed(g, foe, "p1") === true);
+  eye.x = wood.x + 2;
+  check("2칸까지 다가가면 드러난다", battleMod.isConcealed(g, foe, "p1") === false);
+
+  const g2 = mk();
+  for (const a of g2.armies) if (a.ownerId === "p2") { a.alive = false; a.strength = 0; }
+  for (let i = 0; i < 5 && !g2.won; i++) g2.tick(100);
+  check("적 전멸 시 승리", g2.won === "p1", String(g2.won));
 }
 
 console.log("\n=== 결과: " + pass + " pass / " + fail + " fail ===");

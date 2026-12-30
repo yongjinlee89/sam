@@ -9,6 +9,8 @@ const policyMod = require("./policy");
 const weatherMod = require("./weather");
 const diploMod = require("./diplomacy");
 const stratMod = require("./stratagem");
+const formMod = require("./formation");
+const battleMod = require("./battle");
 
 const SEC_PER_DAY = 60;
 
@@ -22,6 +24,8 @@ function makeArmy({ id, ownerId, x, y, strength, type, name }) {
     morale: 90, fatigue: 0, training: 65,
     supplyDays: 18, maxSupplyDays: 28,
     state: "defend", fortLevel: 0, fortBuildProgress: 0,
+    // 진형과 방향 (2026-12 전투 개편). facing 은 라디안, 0 = 동쪽.
+    formation: "eorin", facing: 0, formingUntil: 0,
     target: null, path: [], moveProgress: 0,
     visionBase: 7, alive: true,
     // 계략 재사용 대기 (sim sec). 0 = 언제든 사용 가능.
@@ -216,26 +220,44 @@ function pickRandomCapitals(cityList, n, minDist) {
   return picked;
 }
 
-function createGame({ width, height, factions, botDifficulty }) {
+function createGame({ width, height, factions, botDifficulty, mode }) {
   const diff = ["easy", "normal", "hard", "brutal"].includes(botDifficulty) ? botDifficulty : "normal";
-  // Pre-compute city list (all neutral), then randomly assign one capital per faction.
-  const cityList = defaultCityList(width, height, factions);
-  // Pick min-distance proportional to map size so 5 factions still fit.
-  const mapDiag = Math.hypot(width, height);
-  const minSep = Math.max(40, Math.floor(mapDiag / Math.max(2, factions.length + 0.5)));
-  // Capitals only land on real historical cities — never procedural villages.
-  const capitals = pickRandomCapitals(cityList.filter((c) => !c.minor), factions.length, minSep);
-  factions.forEach((f, i) => {
-    const c = capitals[i];
-    if (!c) return;
-    c.ownerId = f.id;
-    c.isCapital = true;
-    f.home = { x: c.x, y: c.y };
-  });
+  // 전투 모드(會戰): 1대1, 작은 전장, 내정·외교 없음. 규칙 분기는 game.battle 로.
+  const battle = mode === "battle";
+  let cityList, map;
+  if (battle) {
+    const bf = battleMod.generateBattlefield(width, height, (Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0);
+    map = bf.map;
+    const order = Math.random() < 0.5 ? [0, 1] : [1, 0]; // 동/서 진영은 무작위
+    cityList = [];
+    factions.slice(0, 2).forEach((f, i) => {
+      const c = bf.sites.camps[order[i]];
+      f.home = { x: c.x, y: c.y };
+      cityList.push({ x: c.x, y: c.y, ownerId: f.id, name: f.name + " 본영", isCapital: true });
+    });
+    for (const v of bf.sites.villages) {
+      cityList.push({ x: v.x, y: v.y, ownerId: null, name: v.name, isCapital: false, minor: true });
+    }
+  } else {
+    // Pre-compute city list (all neutral), then randomly assign one capital per faction.
+    cityList = defaultCityList(width, height, factions);
+    // Pick min-distance proportional to map size so 5 factions still fit.
+    const mapDiag = Math.hypot(width, height);
+    const minSep = Math.max(40, Math.floor(mapDiag / Math.max(2, factions.length + 0.5)));
+    // Capitals only land on real historical cities — never procedural villages.
+    const capitals = pickRandomCapitals(cityList.filter((c) => !c.minor), factions.length, minSep);
+    factions.forEach((f, i) => {
+      const c = capitals[i];
+      if (!c) return;
+      c.ownerId = f.id;
+      c.isCapital = true;
+      f.home = { x: c.x, y: c.y };
+    });
 
-  factions._cityList = cityList;
-  const map = generateMap(width, height, 42 + (Date.now() & 0xff), factions);
-  delete factions._cityList;
+    factions._cityList = cityList;
+    map = generateMap(width, height, 42 + (Date.now() & 0xff), factions);
+    delete factions._cityList;
+  }
 
   const cities = cityList.map((c, i) =>
     empireMod.makeCity({ id: "c" + i, ownerId: c.ownerId, x: c.x, y: c.y, name: c.name, isCapital: c.isCapital, minor: c.minor })
@@ -257,23 +279,56 @@ function createGame({ width, height, factions, botDifficulty }) {
 
   // Bot armies scale with difficulty so harder AIs feel pressure faster.
   const BOT_TROOP_MULT = { easy: 0.85, normal: 1.0, hard: 1.6, brutal: 2.4 };
-  for (const f of factions) {
-    const cap = cities.find((c) => c.ownerId === f.id && c.isCapital);
-    if (!cap) continue;
-    const mult = f.isBot ? (BOT_TROOP_MULT[diff] || 1.0) : 1.0;
-    const baseStr = Math.round(3500 * mult);
-    armies.push(Object.assign(
-      makeArmy({ id: newId(), ownerId: f.id, x: cap.x, y: cap.y, strength: baseStr, type: "infantry", name: cap.name + " 수비대" }),
-      { state: "fortified", fortLevel: 1 }
-    ));
+  if (battle) {
+    // 전투 모드: 양측이 같은 편제(중군·선봉·좌우군·양익 기병)로 시작한다.
+    const taken = new Set();
+    for (const f of factions) {
+      const cap = cities.find((c) => c.ownerId === f.id && c.isCapital);
+      if (!cap) continue;
+      const dir = cap.x < width / 2 ? 1 : -1; // 적 방향
+      const mult = f.isBot ? (battleMod.BOT_TROOP_MULT[diff] || 1.0) : 1.0;
+      for (const r of battleMod.ROSTER) {
+        const pos = r.camp
+          ? { x: cap.x, y: cap.y }
+          : battleMod.findOpenTile(map, cap.x + r.dx * dir, cap.y + r.dy, taken);
+        const a = makeArmy({
+          id: newId(), ownerId: f.id, x: pos.x, y: pos.y,
+          strength: Math.round(r.strength * mult), type: r.type, name: r.name,
+        });
+        a.supplyDays = 11; a.maxSupplyDays = 15;       // 짧은 회전 — 보급이 빨리 문제 된다
+        a.visionBase = r.type === "cavalry" ? 9 : 6;   // 기병은 척후를 겸한다
+        a.facing = dir > 0 ? 0 : Math.PI;
+        a.formation = r.camp ? "bangwon" : "eorin";
+        a.battleRole = r.role;
+        if (r.camp) { a.state = "fortified"; a.fortLevel = 1; }
+        armies.push(a);
+      }
+      // 내정이 없다: 군자금(계략·척후용)만 고정 지급, 자동화는 전부 끈다.
+      const emp = empires[f.id];
+      emp.gold = 500; emp.autoDelegate = false; emp.autoForm = false; emp.autoInternal = false;
+    }
+  } else {
+    for (const f of factions) {
+      const cap = cities.find((c) => c.ownerId === f.id && c.isCapital);
+      if (!cap) continue;
+      const mult = f.isBot ? (BOT_TROOP_MULT[diff] || 1.0) : 1.0;
+      const baseStr = Math.round(3500 * mult);
+      armies.push(Object.assign(
+        makeArmy({ id: newId(), ownerId: f.id, x: cap.x, y: cap.y, strength: baseStr, type: "infantry", name: cap.name + " 수비대" }),
+        { state: "fortified", fortLevel: 1 }
+      ));
+    }
   }
 
   const game = {
     map, factions, supplyNodes, armies, spies: [], events: [],
-    simTime: 0, speed: 10, day: 1, won: null,
+    simTime: 0, speed: battle ? 2 : 10, day: 1, won: null,
     eliminated: {}, // factionId → simTime when their last city fell
     cities, empires,
     botDifficulty: diff,
+    // 전투 모드 플래그와 템포: 교전 사상 속도 ×3 (한 판이 수 분 안에 결판나게).
+    battle, mode: battle ? "battle" : "campaign",
+    combatRateMul: battle ? 3 : 1,
   };
 
   // 날씨 / 외교 / 계략 초기화.
@@ -305,7 +360,20 @@ function createGame({ width, height, factions, botDifficulty }) {
   // 장수 시스템: shared pool, 4 starting generals per faction; initial capital
   // guard armies get a commander immediately.
   empireMod.initGenerals(game);
-  for (const a of armies) empireMod.assignGeneral(game, a, "guard");
+  if (battle) {
+    // 전투 모드는 부대가 6개 — 모든 부대에 장수가 붙도록 인재풀을 6명까지 채운다.
+    for (const f of factions) {
+      let have = game.generals.filter((g) => g.ownerId === f.id).length;
+      for (const g of game.generals) {
+        if (have >= battleMod.ROSTER.length) break;
+        if (!g.ownerId) { g.ownerId = f.id; have++; }
+      }
+    }
+    pushEvent(game, null, "전투 개시 — 적 본영을 함락하거나 적군을 전멸시켜라");
+  }
+  for (const a of armies) {
+    empireMod.assignGeneral(game, a, battle && a.battleRole !== "guard" ? "attack" : "guard");
+  }
 
   game.tick = function (realMs) {
     if (game.won) return;
@@ -323,20 +391,31 @@ function createGame({ width, height, factions, botDifficulty }) {
     stepSpies(game, dt);
     // 매복은 전투 직후에 판정한다 — 적이 막 진입한 타일에서 터져야 자연스럽다.
     stratMod.stepAmbushes(game, dt);
-    empireMod.advanceBuildQueues(game, dt);
-    // Continuous income/upkeep — credits gold/food/manpower proportionally per tick so
-    // the HUD ticks up smoothly instead of jumping only at day boundaries.
-    empireMod.stepEmpireEconomy(game, dt);
+    // 전투 모드는 하루(60초)가 길다 — 봇 진형 판단을 10초마다 돌린다.
+    if (game.battle && game.simTime - (game._autoFormT || 0) >= 10) {
+      game._autoFormT = game.simTime;
+      formMod.autoFormationTurn(game);
+    }
+    if (!game.battle) {
+      empireMod.advanceBuildQueues(game, dt);
+      // Continuous income/upkeep — credits gold/food/manpower proportionally per tick so
+      // the HUD ticks up smoothly instead of jumping only at day boundaries.
+      empireMod.stepEmpireEconomy(game, dt);
+    }
 
     // Run daily logic once per day crossed (catches huge speed jumps).
     for (let d = 0; d < daysCrossed; d++) {
       // 날씨가 먼저다 — 오늘의 보급 소모/식량 생산이 이 결과를 읽는다.
       weatherMod.dailyWeatherTick(game, empireMod.seasonOf(game.day).idx,
         (text) => pushEvent(game, null, text));
-      diploMod.dailyDiploTick(game);
+      if (!game.battle) diploMod.dailyDiploTick(game);
+      // AI/위임 부대 자동 진형 선택 (행군→장사진, 수비→방원진, 공세→어린/학익).
+      formMod.autoFormationTurn(game);
       stepDailyTick(game);
-      empireMod.dailyEmpireTick(game);
+      // 전투 모드엔 내정이 없다 — 징병·건설·민병·자동 합병 전부 건너뛴다.
+      if (!game.battle) empireMod.dailyEmpireTick(game);
       empireMod.updateSiegeStatus(game);
+      if (game.battle) continue;
       // Consolidation pass: small adjacent friendly armies of the same role
       // merge into the largest neighbor. Cuts army count → fewer per-tick
       // pathfinding/supply/policy passes → faster sim, also makes delegated
@@ -469,7 +548,8 @@ function stepArmies(game, dt) {
     if (!a.alive) continue;
 
     if (a.state === "build") {
-      a.fortBuildProgress += dt / (SEC_PER_DAY * 1.5);
+      // 전투 모드에서는 "진 치기"가 전술 행동이다 — 하루 반이 아니라 반나절 남짓.
+      a.fortBuildProgress += dt / (SEC_PER_DAY * (game.battle ? 0.6 : 1.5));
       if (a.fortBuildProgress >= 1) {
         a.fortBuildProgress = 0;
         a.fortLevel = Math.min(3, a.fortLevel + 1);
@@ -524,7 +604,9 @@ function stepArmies(game, dt) {
         // 겨울(0.82)에 폭풍우(0.62)가 겹치면 행군 속도가 절반으로 떨어진다.
         const seasonMove = empireMod.seasonOf(game.day).moveMul;
         const weatherMove = weatherMod.current(game).moveMul;
-        const tilePerDay = 30 * seasonMove * weatherMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
+        // 진형 보정: 장사진(종대) ×1.3, 방원진 ×0.68. 재정렬 중엔 ×0.6.
+        const formMove = formMod.moveMulOf(a, game.simTime);
+        const tilePerDay = 30 * seasonMove * weatherMove * formMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
         const tileSec = SEC_PER_DAY / Math.max(0.001, tilePerDay);
 
         const need = (1 - a.moveProgress) * tileSec;
@@ -538,6 +620,8 @@ function stepArmies(game, dt) {
           a.moveProgress = 0;
           const prevX = a.x, prevY = a.y;
           a.x = next.x; a.y = next.y;
+          // 행군 방향 = 부대의 정면. 교전 중 회전은 stepCombat 쪽이 맡는다.
+          if (a.x !== prevX || a.y !== prevY) a.facing = Math.atan2(a.y - prevY, a.x - prevX);
           occMove(a, prevX, prevY);
           a.path.shift();
           remaining -= need;
@@ -596,6 +680,7 @@ function buildArmyGrid(armies, w) {
 }
 
 function stepCombat(game, dt) {
+  game._combatTick = ((game._combatTick || 0) + 1) | 0;
   const armies = game.armies.filter((a) => a.alive);
   const grid = buildArmyGrid(armies, game.map.width);
   // Max footprint determines the largest possible engagement reach this tick.
@@ -642,9 +727,14 @@ function stepCombat(game, dt) {
       if (B.state === "attack" && A.state !== "attack") { attacker = B; defender = A; }
       else if (A.state === "attack" && B.state !== "attack") { attacker = A; defender = B; }
       else {
-        const ta = tileAt(game.map, A.x, A.y);
-        const tb = tileAt(game.map, B.x, B.y);
-        if ((tb?.defenseMod ?? 1) > (ta?.defenseMod ?? 1)) { attacker = A; defender = B; }
+        // 양쪽 태세가 같다(맞돌격 또는 조우전): 더 좋은 지형에 선 쪽이 수비.
+        // 지형까지 같으면 틱마다 역할을 번갈아 준다 — 배열 순서가 늦은 쪽이 항상
+        // 공격자(돌격·공세 보정 독식)가 되던 편향을 없앤다.
+        const da = tileAt(game.map, A.x, A.y)?.defenseMod ?? 1;
+        const db = tileAt(game.map, B.x, B.y)?.defenseMod ?? 1;
+        if (db > da) { attacker = A; defender = B; }
+        else if (da > db) { attacker = B; defender = A; }
+        else if ((game._combatTick + i + j) & 1) { attacker = A; defender = B; }
         else { attacker = B; defender = A; }
       }
 
@@ -662,6 +752,8 @@ function stepCombat(game, dt) {
       //  - engagement age: per-army first-contact timestamp drives the charge
       //    phase (fresh shock) vs grind phase (sustained melee).
       const flankers = engagedBy.get(defender === A ? i : j) || 1;
+      // 수비 측이 "지금 막" 교전에 들어갔는가 — 급습 판정에 쓴다.
+      const defFresh = !defender._engageStartT || (game.simTime - (defender._lastCombatT || 0)) > 10;
       for (const u of [attacker, defender]) {
         if (!u._engageStartT || (game.simTime - (u._lastCombatT || 0)) > 10) {
           u._engageStartT = game.simTime;
@@ -672,6 +764,39 @@ function stepCombat(game, dt) {
         attackerEngageAge: game.simTime - attacker._engageStartT,
       });
       defender.fortLevel = fortBackup;
+
+      // 방향 전환 입력: 양쪽 모두 "가장 강한 상대" 쪽으로 돌아서려 한다.
+      // 두 부대가 서로 다른 방향에서 물고 늘어지면 한쪽에는 반드시 측면을 내준다.
+      for (const [u, foe] of [[attacker, defender], [defender, attacker]]) {
+        if (u._threatTick !== game.simTime || foe.strength > (u._threatStr || 0)) {
+          u._threatTick = game.simTime;
+          u._threatStr = foe.strength;
+          u._threatX = foe.x; u._threatY = foe.y;
+          u._threatT = game.simTime;
+        }
+      }
+      // 급습(急襲): 첫 접촉이 측면·배후로 들어왔거나, 숲에서 튀어나왔거나, 행군/축성
+      // 중인 부대를 덮쳤다면 — 전열을 갖추기도 전에 맞은 것이다. 사기 충격 + 즉시 피해.
+      if (defFresh && result.sector) {
+        const fromWoods = tileAt(game.map, attacker.x, attacker.y)?.id === "forest";
+        const caughtOff = defender.state === "march" || defender.state === "build";
+        if (result.sector !== "front" || fromWoods || caughtOff) {
+          // 협곡 매복: 산비탈이나 숲에서 골짜기 바닥의 부대를 덮치면 피해가 훨씬 크다.
+          const hiTile = tileAt(game.map, attacker.x, attacker.y)?.id;
+          const gorgeTrap = game.battle && (fromWoods || hiTile === "mountain" || hiTile === "hill")
+            && battleMod.isGorge(game.map, defender.x, defender.y);
+          const shock = (result.sector === "rear" ? 14 : result.sector === "flank" ? 10 : 7) + (gorgeTrap ? 8 : 0);
+          defender.morale = Math.max(0, defender.morale - shock);
+          applyArmyDamage(defender, defender.strength * (gorgeTrap ? 0.06 : 0.02));
+          pushEvent(game, defender.ownerId, `${gorgeTrap ? "협곡에서 매복에 걸렸다" : "급습당했다"}! ${defender.name} 사기 -${shock}`);
+          pushEvent(game, attacker.ownerId, `${attacker.name} ${gorgeTrap ? "협곡 매복 — " : ""}급습 성공!`);
+        }
+      }
+      // 측면/배후 피습 전령 (저빈도).
+      if (result.sector && result.sector !== "front" && Math.random() < 0.05) {
+        pushEvent(game, defender.ownerId,
+          `${defender.name} ${result.sector === "rear" ? "배후" : "측면"} 피습! (${formMod.formOf(defender).name})`);
+      }
 
       // Apply float losses with per-unit accumulators (small per-tick losses build up correctly).
       const aDealt = applyArmyDamage(attacker, result.attLoss);
@@ -722,6 +847,10 @@ function stepCombat(game, dt) {
       }
     }
   }
+  // 교전 중인 부대는 제한된 속도로만 몸을 돌린다 (진형 turnMul).
+  for (const a of armies) {
+    if (a.alive && a._threatTick === game.simTime) formMod.stepFacing(a, dt);
+  }
   game.armies = game.armies.filter((a) => a.alive);
 }
 
@@ -755,12 +884,19 @@ function stepSupply(game) {
     a._nextSupplyT = game.simTime + SEC_PER_DAY;
 
     const supply = traceSupply(game, a);
-    a.lastSupplyState = { connected: supply.connected, interdicted: supply.interdicted, length: supply.length };
+    // 군량은 등 뒤에서 와야 한다 — 보급로가 부대 정면(교전 방향)으로 들어오면
+    // 수송대가 전선을 우회해야 하므로 보급 효율이 절반으로 떨어진다.
+    const frontSupply = supply.connected
+      && formMod.supplyEntrySector(a, supply.path) === "front";
+    a.lastSupplyState = {
+      connected: supply.connected, interdicted: supply.interdicted,
+      length: supply.length, frontSupply,
+    };
     // Cache the path so buildView doesn't re-BFS per snapshot — it reuses this.
     a.lastSupplyPath = supply.connected ? supply.path : [];
 
     if (supply.connected) {
-      const refill = Math.max(0.3, 1.4 - supply.length * 0.03);
+      const refill = Math.max(0.3, 1.4 - supply.length * 0.03) * (frontSupply ? 0.5 : 1);
       a.supplyDays = Math.min(a.maxSupplyDays, a.supplyDays + refill);
       // 통솔 높은 장수가 이끄는 부대는 사기 회복이 빠르다 (+0.03/점, 60 기준).
       const genLead = a._gen ? Math.max(0, (a._gen.lead - 60) * 0.03) : 0;
@@ -807,6 +943,12 @@ function stepDailyTick(game) {
     } else if (a.supplyDays >= 3 && a.morale < 95 && (a.state === "defend" || a.state === "fortified")) {
       a.morale = Math.min(100, a.morale + 3.5);  // garrison recovery 1.5 → 3.5/day
     }
+    // 전투 모드: 본영·거점에 들어와 쉬는 부대는 빠르게 재정비된다 (군량 +2.5, 사기 +8).
+    // 회전 한 판 안에서 "물러나 재편 후 재투입"이 실제 선택지가 되게 한다.
+    if (game.battle && onHomeNode && (a.state === "defend" || a.state === "fortified")) {
+      a.supplyDays = Math.min(a.maxSupplyDays, a.supplyDays + 2.5);
+      a.morale = Math.min(100, a.morale + 8);
+    }
   }
   game.armies = game.armies.filter((a) => a.alive);
 }
@@ -819,6 +961,28 @@ function stepSpies(game, dt) {
 // --- Win condition ---
 
 function checkWinCondition(game) {
+  // 전투 모드: 본영을 잃거나 전군이 궤멸하면 패배.
+  if (game.battle) {
+    for (const f of game.factions) {
+      if (game.eliminated[f.id]) continue;
+      const hasCamp = game.cities.some((c) => c.ownerId === f.id && c.isCapital);
+      const hasArmy = game.armies.some((a) => a.alive && a.ownerId === f.id);
+      if (!hasCamp || !hasArmy) {
+        game.eliminated[f.id] = game.simTime;
+        pushEvent(game, null, `${f.name} ${hasCamp ? "전군 궤멸" : "본영 함락"} — 패배`);
+      }
+    }
+    if (!game.won) {
+      const survivors = game.factions.filter((f) => !game.eliminated[f.id]);
+      if (survivors.length === 1) {
+        game.won = survivors[0].id;
+        pushEvent(game, null, `${survivors[0].name} 승리!`);
+      } else if (survivors.length === 0) {
+        game.won = "draw";
+      }
+    }
+    return;
+  }
   // Step 1: any faction holding zero cities is marked eliminated (한 번만).
   for (const f of game.factions) {
     if (game.eliminated[f.id]) continue;
@@ -856,6 +1020,10 @@ function pushEvent(game, ownerId, text) {
 
 function applyOrder(game, playerId, order) {
   if (!order || typeof order !== "object") return;
+  // 전투 모드에는 내정·외교가 없다.
+  if (game.battle && /^(city:|empire:|diplo:)/.test(String(order.type))) {
+    return { ok: false, msg: "전투 모드에서는 사용할 수 없습니다" };
+  }
   switch (order.type) {
     case "move": return orderMove(game, playerId, order);
     case "attack": return orderAttack(game, playerId, order);
@@ -866,6 +1034,7 @@ function applyOrder(game, playerId, order) {
     case "merge": return orderMerge(game, playerId, order);
     case "spy": return orderSpy(game, playerId, order);
     case "stance": return orderStance(game, playerId, order);
+    case "formation": return orderFormation(game, playerId, order);
     // 계략
     case "stratagem": return stratMod.applyStratagem(game, playerId, order);
     // 외교
@@ -905,7 +1074,19 @@ function orderMove(game, playerId, { armyId, x, y }) {
   const path = findPath(game.map, { x: a.x, y: a.y }, goal);
   if (!path) return;
   a.path = path; a.moveProgress = 0; a.target = goal; a.state = "march";
+  if (path.length) a.facing = Math.atan2(path[0].y - a.y, path[0].x - a.x);
   policyMod.bumpToManual(a);
+}
+
+function orderFormation(game, playerId, { armyId, formation }) {
+  const a = ownArmy(game, playerId, armyId);
+  if (!a) return { ok: false, msg: "부대를 찾을 수 없습니다" };
+  const f = formMod.FORMATIONS[formation];
+  if (!f) return { ok: false, msg: "알 수 없는 진형" };
+  if (a.formation === formation) return { ok: true };
+  a.formation = formation;
+  a.formingUntil = game.simTime + formMod.REFORM_SEC;
+  return { ok: true, msg: `${a.name} → ${f.name} 재정렬 중` };
 }
 function orderAttack(game, playerId, { armyId, targetArmyId, x, y }) {
   const a = ownArmy(game, playerId, armyId); if (!a) return;
@@ -920,6 +1101,8 @@ function orderAttack(game, playerId, { armyId, targetArmyId, x, y }) {
   const path = findPath(game.map, { x: a.x, y: a.y }, goal);
   if (!path) return;
   a.path = path; a.moveProgress = 0; a.target = goal; a.state = "attack";
+  const fp = path.length ? path[0] : goal;
+  if (fp.x !== a.x || fp.y !== a.y) a.facing = Math.atan2(fp.y - a.y, fp.x - a.x);
   policyMod.bumpToManual(a);
 }
 function orderDefend(game, playerId, { armyId }) {
@@ -976,11 +1159,16 @@ function orderMerge(game, playerId, { armyId, intoId }) {
 function orderSpy(game, playerId, { x, y }) {
   // Cost some gold from empire.
   const emp = game.empires[playerId];
-  if (!emp || emp.gold < 50) return;
-  emp.gold -= 50;
+  // 전투 모드의 척후: 더 싸고 넓다 — 숲에 숨은 적도 반경 안이면 드러난다.
+  const cost = game.battle ? 30 : 50;
+  if (!emp || emp.gold < cost) return { ok: false, msg: `군자금 부족 (${cost}G 필요)` };
+  emp.gold -= cost;
   const id = "s" + Math.random().toString(36).slice(2, 7);
-  game.spies.push({ id, ownerId: playerId, x: Math.round(x), y: Math.round(y), ttl: 60, radius: 5 });
-  pushEvent(game, playerId, `세작 파견: (${Math.round(x)}, ${Math.round(y)})`);
+  game.spies.push({
+    id, ownerId: playerId, x: Math.round(x), y: Math.round(y),
+    ttl: game.battle ? 45 : 60, radius: game.battle ? 7 : 5,
+  });
+  pushEvent(game, playerId, `${game.battle ? "척후" : "세작"} 파견: (${Math.round(x)}, ${Math.round(y)})`);
 }
 function orderStance(game, playerId, { armyId, stance }) {
   const a = ownArmy(game, playerId, armyId); if (!a) return;
@@ -1170,20 +1358,26 @@ function buildView(game, playerId, includeTiles) {
   } else {
     vis.fill(0);
   }
+  // 전투 모드: 전장의 지형은 양측 모두 안다(1 = 지형만 보임). 숨는 것은 부대뿐이다.
+  if (game.battle) vis.fill(1);
 
   // Voronoi territory vision (2026-05): divide the entire map into one cell per city
   // (nearest-city by Euclidean distance). Tiles whose nearest city is ours become visible.
   // A player owning an edge city automatically sees all the way to the map border, since
   // their cell extends to wherever the next-nearest city is. The cell map only depends
   // on city positions (which never change), so we compute it once per game and reuse.
-  ensureVoronoi(game);
-  const cellMap = game._voronoiCellMap;
-  const cities = game.cities;
-  const N = w * h;
-  for (let i = 0; i < N; i++) {
-    const idx = cellMap[i];
-    if (idx < 0) continue;
-    if (cities[idx].ownerId === playerId) vis[i] = 2;
+  // 전투 모드에는 영지 시야가 없다 — 보이는 것은 내 부대와 본영이 실제로 보는 것뿐.
+  // 그래서 정찰(기병·척후)이 의미를 갖고, 숲의 매복이 성립한다.
+  if (!game.battle) {
+    ensureVoronoi(game);
+    const cellMap = game._voronoiCellMap;
+    const cities = game.cities;
+    const N = w * h;
+    for (let i = 0; i < N; i++) {
+      const idx = cellMap[i];
+      if (idx < 0) continue;
+      if (cities[idx].ownerId === playerId) vis[i] = 2;
+    }
   }
 
   // Local army/city/spy vision still applies on top — gives detail in foreign territory
@@ -1201,7 +1395,8 @@ function buildView(game, playerId, includeTiles) {
   const ownCities = [];
   for (const c of game.cities) {
     if (!c.ownerId || !shareVision(c.ownerId)) continue;
-    fillCircle(vis, w, h, c.x, c.y, Math.max(2, Math.round(empireMod.cityVisionRadius(c) * visionMul)), 2);
+    const cityVis = game.battle ? (c.isCapital ? 9 : 6) : empireMod.cityVisionRadius(c);
+    fillCircle(vis, w, h, c.x, c.y, Math.max(2, Math.round(cityVis * visionMul)), 2);
     if (c.ownerId === playerId) ownCities.push(c);
   }
   for (const s of game.spies) {
@@ -1220,7 +1415,11 @@ function buildView(game, playerId, includeTiles) {
   for (const a of game.armies) {
     if (!a.alive) continue;
     if (a.ownerId === playerId) armiesView.push(serializeArmy(a, true, game, playerId, ownCoords));
-    else if (vis[a.y * w + a.x] === 2) armiesView.push(serializeArmy(a, false, game, playerId, ownCoords));
+    else if (vis[a.y * w + a.x] === 2) {
+      // 숲에 숨은 적은 시야 안이어도 코앞(3칸)까지 가야 보인다 (전투 모드).
+      if (game.battle && battleMod.isConcealed(game, a, playerId)) continue;
+      armiesView.push(serializeArmy(a, false, game, playerId, ownCoords));
+    }
   }
 
   // City view: own + visible (in fog).
@@ -1355,6 +1554,8 @@ function buildView(game, playerId, includeTiles) {
     // 매복은 건 쪽에게만 보인다 — 적에게 노출되면 함정이 아니다.
     ambushes: stratMod.ambushView(game, playerId),
     stratagems: stratMod.STRATAGEMS,
+    formations: formMod.FORMATIONS,
+    mode: game.mode,
     youEliminated: !!game.eliminated[playerId],
     events: game.events.slice(-30),
   };
@@ -1370,6 +1571,8 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       morale: Math.round(a.morale), fatigue: Math.round(a.fatigue),
       training: Math.round(a.training), supplyDays: +a.supplyDays.toFixed(1),
       state: a.state, fortLevel: a.fortLevel, fortBuildProgress: +a.fortBuildProgress.toFixed(2),
+      formation: a.formation, facing: Math.round((a.facing || 0) * 10) / 10,
+      forming: (a.formingUntil || 0) > game.simTime,
       path: a.path.slice(0, 30), target: a.target,
       footprint: tileFootprint(a.strength),
       lastSupplyState: a.lastSupplyState,
@@ -1403,6 +1606,8 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
   return {
     id: a.id, ownerId: a.ownerId, x: a.x, y: a.y, type: a.type, name: "적군",
     strength: showStr, state: a.state, fortLevel: a.fortLevel,
+    // 진형과 방향은 전장에서 눈으로 보이는 것 — 적이라도 그대로 노출한다.
+    formation: a.formation, facing: Math.round((a.facing || 0) * 10) / 10,
     footprint: tileFootprint(a.strength),
     trail: a.trail ? a.trail.slice(0, 6) : [],
     moveProgress: +a.moveProgress.toFixed(2),

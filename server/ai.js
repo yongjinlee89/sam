@@ -2,6 +2,7 @@
 
 const { applyOrder } = require("./game");
 const stratMod = require("./stratagem");
+const battleMod = require("./battle");
 
 // Per-bot memory (keyed by playerId, scoped under the game). Earlier this was per-game
 // shared, which caused all bots to step on each other's decision cadence.
@@ -42,6 +43,16 @@ function runBotAI(game, playerId) {
   const t = tune(game);
   const decideInterval = BASE_DECIDE_INTERVAL * t.decideMul;
   const cityInterval = BASE_CITY_INTERVAL * t.cityMul;
+
+  // 전투 모드: 내정이 없고 전술만 있다 — 전용 두뇌로 분기.
+  if (game.battle) {
+    if (game.simTime - mem.lastDecide >= Math.max(1.5, 4 * t.decideMul)) {
+      mem.lastDecide = game.simTime;
+      battleBotTurn(game, playerId, mem, t);
+    }
+    stratMod.botStratagemTurn(game, playerId);
+    return;
+  }
 
   if (game.simTime - mem.lastDecide >= decideInterval) {
     mem.lastDecide = game.simTime;
@@ -351,6 +362,182 @@ function pickBuildOrder(c, emp, game, opts) {
   if (emp.gold < goldNeed || emp.manpower < mpNeed) return null;
 
   return { kind: "formation", unitType, size, role };
+}
+
+// === 전투 모드 봇 ============================================================
+// 사람과 같은 시야 규칙으로 싸운다 (battle.visibleEnemies) — 숲의 매복에 봇도 속는다.
+//  - 중군은 본영을 지킨다.
+//  - 적이 안 보이면: 기병은 양 날개 촌락 쪽으로 척후, 보병 본대는 중앙 촌락 →
+//    적 본영 순으로 뭉쳐서 전진.
+//  - 적이 보이면: 본대는 가장 가까운 적 하나에 화력을 모으고, 기병은 표적의
+//    옆구리 지점으로 돌아간 뒤 측면에서 돌입한다.
+//  - 수적 열세면 가까운 아군 거점으로 물러나 방진을 친다.
+// 같은 명령을 반복해서 내리지 않는다 — 재명령은 경로와 타일 진행도를 초기화해
+// 험지에서 부대가 제자리걸음을 하게 만든다.
+function battleBotTurn(game, playerId, mem, tt) {
+  const mine = game.armies.filter((a) => a.alive && a.ownerId === playerId);
+  if (!mine.length) return;
+  const myCamp = game.cities.find((c) => c.ownerId === playerId && c.isCapital);
+  const enemyCamp = game.cities.find((c) => c.isCapital && c.ownerId && c.ownerId !== playerId);
+  const seen = battleMod.visibleEnemies(game, playerId);
+  if (!mem.orders) mem.orders = {};
+
+  const issue = (a, order, key) => {
+    const idle = (!a.path || a.path.length === 0)
+      && !(a._lastCombatT && game.simTime - a._lastCombatT < 4);
+    if (mem.orders[a.id] === key && !idle) return;
+    // 같은 키라도 한가하게 서 있으면 다시 내린다 (단, 너무 자주는 아님).
+    if (mem.orders[a.id] === key && game.simTime - (mem.orderT?.[a.id] || -99) < 12) return;
+    mem.orders[a.id] = key;
+    if (!mem.orderT) mem.orderT = {};
+    mem.orderT[a.id] = game.simTime;
+    applyOrder(game, playerId, Object.assign({ armyId: a.id }, order));
+  };
+  const moveTo = (a, x, y, tag) => {
+    if (cheby(a, { x, y }) <= 1) return;
+    issue(a, { type: "move", x, y }, "m|" + tag + "|" + x + "," + y);
+  };
+  const attackArmy = (a, e) => {
+    // 표적이 3칸 넘게 움직이면 새 명령으로 본다.
+    const key = "a|" + e.id + "|" + Math.round(e.x / 3) + "," + Math.round(e.y / 3);
+    issue(a, { type: "attack", targetArmyId: e.id, x: e.x, y: e.y }, key);
+  };
+
+  // 사기 붕괴 직전 부대는 본영으로 뺀다.
+  // 재정비: 사기가 꺾였거나 군량이 바닥난 부대는 본영으로 물려 쉬게 한다.
+  // 충분히 회복(사기 55+, 군량 4일+)할 때까지 전선에 다시 내보내지 않는다 —
+  // 이게 없으면 패잔병이 본영과 전선 사이를 오가며 굶어 죽는다.
+  if (!mem.rest) mem.rest = {};
+  const fit = [];
+  for (const a of mine) {
+    if (a.battleRole === "guard") { fit.push(a); continue; }
+    const worn = a.morale < 24 || a.supplyDays < 0.5;
+    if (worn) mem.rest[a.id] = true;
+    else if (mem.rest[a.id] && a.morale >= 55 && a.supplyDays >= 4) mem.rest[a.id] = false;
+    if (!mem.rest[a.id]) { if (a.state !== "retreat") fit.push(a); continue; }
+    if (!myCamp) continue;
+    if (cheby(a, myCamp) > 1) {
+      // 교전 중이면 패주(후퇴 명령), 아니면 본영으로 행군.
+      if (a.state !== "retreat" || !a.path || a.path.length === 0) moveTo(a, myCamp.x, myCamp.y, "rest");
+    } else if (a.state !== "defend" && a.state !== "fortified") {
+      applyOrder(game, playerId, { type: "defend", armyId: a.id });
+      mem.orders[a.id] = "resting";
+    }
+  }
+
+  const guard = fit.find((a) => a.battleRole === "guard");
+  const field = fit.filter((a) => a !== guard);
+
+  // 야전군이 소멸했고 본영 근처에 적도 안 보이면, 중군이 직접 적 본영으로 나간다 —
+  // 양쪽 수비대가 각자 본영에 틀어박혀 영원히 대치하는 것을 막는다.
+  let sortie = false;
+  if (!field.length && guard && enemyCamp && !seen.some((e) => cheby(e, myCamp || guard) <= 12)) {
+    mem.sortieT = mem.sortieT || game.simTime;
+    sortie = game.simTime - mem.sortieT > 40;
+  } else {
+    mem.sortieT = 0;
+  }
+
+  // 중군: 본영 사수 (출격 중이 아니면).
+  if (guard && sortie) {
+    const near = seen.slice().sort((p, q) => cheby(p, guard) - cheby(q, guard))[0];
+    if (near && cheby(near, guard) <= 6) attackArmy(guard, near);
+    else issue(guard, { type: "attack", x: enemyCamp.x, y: enemyCamp.y }, "sortie");
+  } else if (guard && myCamp) {
+    const near = seen.filter((e) => cheby(e, myCamp) <= 4).sort((p, q) => cheby(p, myCamp) - cheby(q, myCamp))[0];
+    if (near && guard.strength >= near.strength * 0.7 && cheby(guard, myCamp) <= 3) attackArmy(guard, near);
+    else moveTo(guard, myCamp.x, myCamp.y, "home");
+  }
+
+  if (!field.length) return;
+  const inf = field.filter((a) => a.type !== "cavalry");
+  const cav = field.filter((a) => a.type === "cavalry");
+  const core = inf.length ? inf : field;
+  let cx = 0, cy = 0, coreStr = 0;
+  for (const a of core) { cx += a.x; cy += a.y; coreStr += a.strength; }
+  cx /= core.length; cy /= core.length;
+  const centroid = { x: Math.round(cx), y: Math.round(cy) };
+
+  // 본영이 위협받으면 전군 회군.
+  const campThreat = myCamp
+    ? seen.filter((e) => cheby(e, myCamp) <= 9).sort((p, q) => cheby(p, myCamp) - cheby(q, myCamp))[0]
+    : null;
+
+  // 표적: 본영 위협 > 본대에서 가장 가까운 가시 적.
+  let target = campThreat || null;
+  if (!target && seen.length) {
+    target = seen.slice().sort((p, q) => cheby(p, centroid) - cheby(q, centroid))[0];
+    if (cheby(target, centroid) > 34) target = null;
+  }
+
+  if (target) {
+    let enemyStr = 0;
+    for (const e of seen) if (cheby(e, target) <= 7) enemyStr += e.strength;
+    const ratio = (coreStr + cav.reduce((s, a) => s + a.strength, 0)) / Math.max(1, enemyStr);
+    // 20일이 넘도록 결판이 안 나면 계산을 접고 결전을 건다 (대치 고착 방지).
+    if (ratio >= tt.attackRatio * 0.85 || campThreat || game.day >= 20) {
+      for (const a of core) attackArmy(a, target);
+      // 기병: 본대→표적 축의 수직 방향으로 6칸 벗어난 지점에 먼저 가고, 거기서 돌입.
+      const ux = target.x - cx, uy = target.y - cy;
+      const ul = Math.hypot(ux, uy) || 1;
+      const px = -uy / ul, py = ux / ul;
+      cav.forEach((a, i) => {
+        const side = i % 2 === 0 ? 1 : -1;
+        const wx = clamp(Math.round(target.x + px * 6 * side + (ux / ul) * 2), 1, game.map.width - 2);
+        const wy = clamp(Math.round(target.y + py * 6 * side + (uy / ul) * 2), 1, game.map.height - 2);
+        const key = target.id + "|" + side;
+        if (!mem.flank) mem.flank = {};
+        const inPos = mem.flank[a.id] === key || cheby(a, { x: wx, y: wy }) <= 2
+          || cheby(a, target) <= 3;
+        if (inPos) { mem.flank[a.id] = key; attackArmy(a, target); }
+        else moveTo(a, wx, wy, "flank" + key);
+      });
+    } else {
+      // 열세: 가장 가까운 아군 거점으로 물러난다.
+      const holds = game.cities.filter((c) => c.ownerId === playerId);
+      const hold = holds.length
+        ? holds.reduce((b, c) => (cheby(c, centroid) < cheby(b, centroid) ? c : b), holds[0])
+        : myCamp;
+      if (hold) for (const a of field) moveTo(a, hold.x, hold.y, "fallback");
+    }
+    return;
+  }
+
+  // 적이 안 보인다 — 척후를 풀고 본대는 목표로 전진.
+  const villages = game.cities.filter((c) => !c.isCapital).sort((p, q) => p.y - q.y);
+  const midV = villages.length ? villages[Math.floor(villages.length / 2)] : null;
+  let objective = null;
+  if (midV && midV.ownerId !== playerId) objective = midV;
+  else if (enemyCamp) objective = enemyCamp;
+  if (objective) {
+    core.forEach((a, i) => {
+      // 선두 한 부대만 거점 타일에 올라가 점령하고, 나머지는 주변에 포진한다.
+      if (i === 0 || objective.isCapital) {
+        issue(a, { type: "attack", x: objective.x, y: objective.y }, "o|" + objective.id);
+      } else {
+        const off = i % 2 === 0 ? 3 : -3;
+        moveTo(a, clamp(objective.x, 1, game.map.width - 2),
+          clamp(objective.y + off, 1, game.map.height - 2), "esc" + objective.id);
+      }
+    });
+  }
+  // 기병 척후: 북/남 촌락 → 적 본영 측방을 훑는다.
+  cav.forEach((a, i) => {
+    if (!mem.scout) mem.scout = {};
+    const st = mem.scout[a.id] || 0;
+    const wing = villages.length ? (i % 2 === 0 ? villages[0] : villages[villages.length - 1]) : null;
+    let dest = null;
+    if (st === 0 && wing) dest = { x: wing.x, y: wing.y };
+    else if (enemyCamp) {
+      dest = {
+        x: clamp(Math.round((enemyCamp.x + (wing ? wing.x : enemyCamp.x)) / 2), 1, game.map.width - 2),
+        y: clamp(enemyCamp.y + (i % 2 === 0 ? -9 : 9), 1, game.map.height - 2),
+      };
+    }
+    if (!dest) return;
+    if (cheby(a, dest) <= 3) { mem.scout[a.id] = st === 0 ? 1 : 0; return; }
+    moveTo(a, dest.x, dest.y, "scout" + st);
+  });
 }
 
 function cheby(a, b) { return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)); }

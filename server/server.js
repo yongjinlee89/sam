@@ -71,6 +71,7 @@ function publicRoomList() {
     id: r.id,
     players: r.players.map((p) => ({ name: p.name, faction: p.faction, ready: p.ready })),
     started: !!r.game,
+    mode: r.mode || "campaign",
   }));
 }
 
@@ -160,6 +161,7 @@ function roomPublic(room) {
       voice: { on: !!(p.voice && p.voice.on), muted: !!(p.voice && p.voice.muted) },
     })),
     started: !!room.game,
+    mode: room.mode || "campaign",
   };
 }
 
@@ -222,10 +224,11 @@ function startGame(room) {
   // 2026-05 grand update: map area ×5 (400×250 → 900×560). Wire cost is held
   // down by RLE-compressed vis + palette-encoded tiles (see buildView); render
   // cost by chunked terrain on the client.
-  room.game = createGame({
-    width: 900, height: 560, factions,
-    botDifficulty: room.botDifficulty || "normal",
-  });
+  // 전투 모드(會戰): 1대1 전용의 작은 전장. 전국 모드는 기존 대륙 지도.
+  const battle = room.mode === "battle";
+  room.game = createGame(battle
+    ? { width: 160, height: 100, factions: factions.slice(0, 2), botDifficulty: room.botDifficulty || "normal", mode: "battle" }
+    : { width: 900, height: 560, factions, botDifficulty: room.botDifficulty || "normal" });
 
   // Tick loop: 10 ticks/sec for sim accuracy; broadcast snapshots at 5 Hz.
   // Decoupling matters because buildView (vision mask + serialization) is the heaviest
@@ -300,12 +303,14 @@ io.on("connection", (socket) => {
   }
   const newBot = makeBot();
 
-  socket.on("lobby:create-solo", ({ name, aiCount, difficulty }, ack) => {
+  socket.on("lobby:create-solo", ({ name, aiCount, difficulty, mode }, ack) => {
     // 이전 방을 반드시 떠난다. 남아 있으면 그 방의 tick 루프가 이 소켓으로
     // game:state 를 계속 쏘고, 서로 다른 두 게임의 스냅샷이 5Hz 로 번갈아
     // 도착해 화면이 깜빡이며 진행이 멈춘 것처럼 보인다.
     leaveRoom(socket);
-    const ai = Math.max(1, Math.min(MAX_AI_SOLO, (aiCount | 0) || 1));
+    const battle = mode === "battle";
+    // 전투 모드는 1대1 — AI 는 정확히 하나.
+    const ai = battle ? 1 : Math.max(1, Math.min(MAX_AI_SOLO, (aiCount | 0) || 1));
     const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
     const roomId = "s" + Math.random().toString(36).slice(2, 8);
     const player = {
@@ -318,6 +323,7 @@ io.on("connection", (socket) => {
     const room = {
       id: roomId, players: [player], game: null, tickHandle: null,
       botDifficulty: diff,
+      mode: battle ? "battle" : "campaign",
     };
     for (let i = 0; i < ai; i++) room.players.push(newBot(room));
     rooms.set(roomId, room);
@@ -330,7 +336,7 @@ io.on("connection", (socket) => {
     broadcastLobby();
   });
 
-  socket.on("lobby:create", ({ name, difficulty }, ack) => {
+  socket.on("lobby:create", ({ name, difficulty, mode }, ack) => {
     leaveRoom(socket); // 이전 방 정리 — 이유는 lobby:create-solo 주석 참고
     const diff = ["easy", "normal", "hard", "brutal"].includes(difficulty) ? difficulty : "normal";
     const roomId = "r" + Math.random().toString(36).slice(2, 8);
@@ -345,6 +351,7 @@ io.on("connection", (socket) => {
     const room = {
       id: roomId, players: [player], game: null, tickHandle: null,
       botDifficulty: diff,
+      mode: mode === "battle" ? "battle" : "campaign",
     };
     rooms.set(roomId, room);
     socketRoom.set(socket.id, roomId);
@@ -360,6 +367,7 @@ io.on("connection", (socket) => {
     if (!room) return ack && ack({ error: "방이 없습니다" });
     if (room.game) return ack && ack({ error: "이미 시작됨" });
     if (room.players.length >= MAX_PLAYERS) return ack && ack({ error: "정원 초과" });
+    if (room.mode === "battle" && room.players.length >= 2) return ack && ack({ error: "전투 모드는 1대1입니다 (정원 2명)" });
     const humans = room.players.filter((p) => !p.isBot).length;
     if (humans >= MAX_HUMANS) return ack && ack({ error: "사람 정원 초과 (최대 " + MAX_HUMANS + "명)" });
     // 검증을 모두 통과한 뒤에 이전 방을 떠난다 — 참가에 실패했는데 원래 방까지
@@ -386,6 +394,7 @@ io.on("connection", (socket) => {
     const room = roomId ? rooms.get(roomId) : null;
     if (!room || room.game) return;
     if (room.players.length >= MAX_PLAYERS) return;
+    if (room.mode === "battle" && room.players.length >= 2) return; // 1대1
     // Only host (first human) can add/remove bots.
     const host = room.players.find((p) => !p.isBot);
     if (!host || host.socketId !== socket.id) return;
@@ -458,7 +467,7 @@ io.on("connection", (socket) => {
     const room = roomId ? rooms.get(roomId) : null;
     if (!room || !room.game) return;
     // Both players agree by averaging - simple shared speed for now.
-    room.game.setSpeed(Math.max(0, Math.min(200, +speed || 1)));
+    room.game.setSpeed(Number.isFinite(+speed) ? Math.max(0, Math.min(200, +speed)) : 1);
   });
 
   // Resume an in-game session after the socket reconnects (mobile screen-off,

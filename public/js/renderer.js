@@ -55,13 +55,17 @@ state.resizeCanvas = resizeCanvas;
 window.addEventListener("resize", resizeCanvas);
 resizeCanvas();
 
-function tileToScreen(tx, ty) {
+// 평면(2D) 투영. 3D 모드에서는 renderer3d.js 가 state.tileToScreen 을 원근 투영으로
+// 바꿔 끼운다 — 이 파일의 그리기 코드도 반드시 아래 tileToScreen(위임판)을 거쳐야
+// 라벨·선택 고리·명령 표시가 실제 모델 위에 정확히 얹힌다.
+function flatTileToScreen(tx, ty) {
   const z = state.camera.zoom;
   const cx = window.innerWidth / 2;
   const cy = window.innerHeight / 2;
   return { x: cx + (tx - state.camera.x) * z, y: cy + (ty - state.camera.y) * z };
 }
-state.tileToScreen = tileToScreen;
+state.tileToScreen = flatTileToScreen;
+function tileToScreen(tx, ty) { return state.tileToScreen(tx, ty); }
 
 function screenToTile(sx, sy) {
   const z = state.camera.zoom;
@@ -1122,7 +1126,8 @@ function draw() {
   chunkFrame++;
 
   // World top-left in screen coords.
-  const center = tileToScreen(w / 2, h / 2);
+  const center = flatTileToScreen(w / 2, h / 2);
+  state.labelRects = [];   // 이번 프레임의 부대/도시 표식 영역 (클릭 판정용)
   const wPx = w * z, hPx = h * z;
   const dx = Math.round(center.x - wPx / 2);
   const dy = Math.round(center.y - hPx / 2);
@@ -1509,6 +1514,9 @@ function draw() {
       hx = a.x + (next.x - a.x) * mp;
       hy = a.y + (next.y - a.y) * mp;
     }
+    // 3D 는 부대 위치를 프레임 보간한다 — 표식도 같은 위치를 따라가야 어긋나지 않는다.
+    const sp3 = !flat && state.armyRenderPos ? state.armyRenderPos(a.id) : null;
+    if (sp3) { hx = sp3.x; hy = sp3.y; }
     const cs = tileToScreen(hx, hy);
 
     if (flat && !onCity) {
@@ -1652,7 +1660,7 @@ function draw() {
     }
 
     // === 군기(軍旗): waving faction banner on a pole — unit identity at a glance ===
-    if (z >= 6 && !moving) {
+    if (flat && z >= 6 && !moving) {
       const t2 = Date.now() / 250 + (a.id.charCodeAt(1) || 0);
       const poleH = z * 1.5;
       const px2 = cs.x - r * z * 0.5, py2 = cs.y - z * 0.3;
@@ -1678,8 +1686,9 @@ function draw() {
     }
 
     // Outline (selection) — 회전하는 점선 링 + 은은한 글로우 링.
-    const isSel = state.selected && state.selected.kind === "army" && state.selected.id === a.id;
-    if (isSel) {
+    const isSel = (state.selected && state.selected.kind === "army" && state.selected.id === a.id)
+      || (state.selectedGroup && state.selectedGroup.indexOf(a.id) >= 0);
+    if (isSel && flat) {   // 3D 의 선택 고리는 지면에 눕힌 메시(renderer3d.js)가 담당
       const selR = r * z * 1.05;
       const tSel = Date.now();
       ctx.strokeStyle = "rgba(255,255,255,0.25)";
@@ -1698,11 +1707,37 @@ function draw() {
       ctx.lineDashOffset = 0;
     }
 
+    // 진형 방향 화살표 — 선택 중이거나 교전 중일 때 부대의 정면을 보여준다.
+    // 측면/배후가 약점이 된 이상, 어느 쪽을 보고 있는지가 곧 생사다.
+    if (isMine && (isSel || a.inCombat) && a.facing != null && z >= 4) {
+      const fl = r + 1.5;
+      const tip = tileToScreen(hx + Math.cos(a.facing) * fl, hy + Math.sin(a.facing) * fl);
+      const base = tileToScreen(hx + Math.cos(a.facing) * (r * 0.6), hy + Math.sin(a.facing) * (r * 0.6));
+      const ang = Math.atan2(tip.y - base.y, tip.x - base.x);
+      const ah = Math.max(6, z * 0.5);
+      ctx.strokeStyle = a.inCombat ? "rgba(255,120,70,0.9)" : "rgba(255,235,170,0.85)";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y);
+      ctx.lineTo(tip.x, tip.y);
+      ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.beginPath();
+      ctx.moveTo(tip.x + Math.cos(ang) * ah, tip.y + Math.sin(ang) * ah);
+      ctx.lineTo(tip.x + Math.cos(ang + 2.5) * ah * 0.7, tip.y + Math.sin(ang + 2.5) * ah * 0.7);
+      ctx.lineTo(tip.x + Math.cos(ang - 2.5) * ah * 0.7, tip.y + Math.sin(ang - 2.5) * ah * 0.7);
+      ctx.closePath();
+      ctx.fill();
+    }
+
     // Banner with strength label
     // 도시 주둔 부대는 배너를 성곽 위로 올려 성이 보이게 한다.
-    const by = onCity ? cs.y - z * 2.6 : cs.y;
+    // 3D 에서는 병사를 가리지 않도록 군기 높이 위로 띄운다.
+    const by = onCity ? cs.y - z * 2.6 : flat ? cs.y : cs.y - Math.max(16, z * 1.55);
     const bw = Math.max(46, Math.min(z * r * 0.95, 110));
     const bh = z >= 12 ? 17 : 13;
+    state.labelRects.push({ kind: "army", id: a.id, ownerId: a.ownerId,
+      x0: cs.x - bw / 2 - 4, x1: cs.x + bw / 2 + 4, y0: by - bh / 2 - 16, y1: by + bh / 2 + 4 });
     ctx.fillStyle = "rgba(243,235,213,0.94)";
     ctx.fillRect(cs.x - bw / 2, by - bh / 2, bw, bh);
     ctx.strokeStyle = `rgb(${fr},${fg},${fb})`;
@@ -1732,6 +1767,7 @@ function draw() {
       // 장수 깃발 + 상태: ★장수명 우선 표시 (장수 있는 부대는 적군도 표시).
       const parts = [];
       if (a.general) parts.push("★" + a.general);
+      if (z >= 12 && a.formation) parts.push(a.forming ? "재정렬" : formLabel(a.formation));
       if (isMine && z >= 12) parts.push(stateLabel(a.state) + (a.fortLevel ? " ⛫" + a.fortLevel : ""));
       if (parts.length) {
         const lbl = parts.join(" · ");
@@ -1764,7 +1800,7 @@ function draw() {
       if (a.lastSupplyState.interdicted || !a.lastSupplyState.connected) {
         ctx.fillStyle = a.lastSupplyState.interdicted ? "#ff5050" : "#ffaa00";
         ctx.beginPath();
-        ctx.arc(cs.x + bw / 2 - 4, cs.y - bh / 2 + 4, 3, 0, Math.PI * 2);
+        ctx.arc(cs.x + bw / 2 - 4, by - bh / 2 + 4, 3, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -1772,7 +1808,7 @@ function draw() {
     // Policy badge (auto-policy armies)
     if (isMine && a.policy && a.policy.kind !== "manual") {
       const px = cs.x - bw / 2 - 7;
-      const py = cs.y;
+      const py = by;
       ctx.fillStyle = "rgba(243,235,213,0.94)";
       ctx.beginPath();
       ctx.arc(px, py, 7, 0, Math.PI * 2);
@@ -1832,6 +1868,40 @@ function draw() {
     ctx.strokeRect(s.x - z / 2, s.y - z / 2, z, z);
     ctx.setLineDash([]);
   }
+
+  // 부대 선택 상자 (좌드래그) — RTS 표준 밴드 셀렉트.
+  if (state.dragBox) {
+    const b = state.dragBox;
+    ctx.fillStyle = "rgba(255,230,160,0.10)";
+    ctx.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+    ctx.strokeStyle = "rgba(255,230,160,0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+    ctx.setLineDash([]);
+  }
+
+  // 우클릭 명령 지점 표식 — 짧게 수축하는 링.
+  if (state.orderMarker) {
+    const remain = state.orderMarker.until - Date.now();
+    if (remain <= 0) {
+      state.orderMarker = null;
+    } else {
+      const m = state.orderMarker;
+      const s = tileToScreen(m.x, m.y);
+      const k = remain / 700;
+      const rr = 8 + k * 26;
+      ctx.strokeStyle = m.attack ? `rgba(255,80,50,${0.4 + k * 0.6})` : `rgba(255,220,120,${0.4 + k * 0.6})`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, rr, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.fill();
+    }
+  }
 }
 
 function formatStrength(n) {
@@ -1843,6 +1913,9 @@ function stateLabel(s) {
     march: "행군", defend: "수비", fortified: "주둔",
     build: "축성", attack: "공격", retreat: "후퇴", skirmish: "교란",
   })[s] || s;
+}
+function formLabel(f) {
+  return ({ eorin: "어린진", hakik: "학익진", jangsa: "장사진", bangwon: "방원진" })[f] || f;
 }
 
 // On new game, drop terrain caches (base + chunks + minimap).

@@ -4,40 +4,119 @@
 const state = window.SAM;
 const canvas = document.getElementById("canvas");
 
-let dragging = false;
-let dragStart = null;
-let dragMoved = false;
-let lastMoveTime = 0;
+// === RTS 조작 체계 (2026-12 전투 개편) ========================================
+//  - 좌클릭: 선택 (부대/도시).  좌드래그: 선택 상자 — 내 부대를 묶어서 선택.
+//  - 우클릭: 선택 부대(들) 즉시 명령 — 적이면 공격, 아니면 이동. 진형 오프셋 유지.
+//  - 우드래그/중드래그: 화면 이동(팬).  휠: 줌.
+//  - 터치: 한 손가락 팬 + 탭 선택, 두 손가락 핀치줌, 더블탭 이동 (기존 유지).
 
-// ---- Mouse / desktop ----
+let leftDown = null;    // { x, y } 좌버튼 누른 지점
+let panDrag = null;     // { x, y, camX, camY } 우/중버튼 팬
+let panMoved = false;
+
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
 canvas.addEventListener("mousedown", (e) => {
-  dragging = true;
-  dragStart = { x: e.clientX, y: e.clientY, camX: state.camera.x, camY: state.camera.y };
-  dragMoved = false;
+  if (e.button === 0) {
+    leftDown = { x: e.clientX, y: e.clientY };
+    state.dragBox = null;
+  } else {
+    panDrag = { x: e.clientX, y: e.clientY, camX: state.camera.x, camY: state.camera.y };
+    panMoved = false;
+  }
 });
-canvas.addEventListener("mousemove", (e) => {
+
+// 화면에서 (dx, dy)px 끌면 지면으로 몇 타일인가. 3D 는 원근·기울기·시점 회전을 반영한다.
+function panDelta(dx, dy) {
+  if (state.use3D && state.panDelta3D) return state.panDelta3D(dx, dy);
+  return { x: dx / state.camera.zoom, y: dy / state.camera.zoom };
+}
+
+// 키보드: Q/E 시점 회전, WASD·방향키 화면 이동. (산에 가린 협곡을 돌려 볼 수 있다)
+const keys = new Set();
+const CAM_KEYS = { KeyQ: 1, KeyE: 1, KeyW: 1, KeyA: 1, KeyS: 1, KeyD: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1 };
+window.addEventListener("keydown", (e) => {
+  if (!CAM_KEYS[e.code] || e.ctrlKey || e.metaKey || e.altKey || !state.gameView) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "")) return;
+  e.preventDefault();
+  if (!keys.size) { keyT = performance.now(); requestAnimationFrame(keyStep); }
+  keys.add(e.code);
+});
+window.addEventListener("keyup", (e) => keys.delete(e.code));
+window.addEventListener("blur", () => keys.clear());
+let keyT = 0;
+function keyStep(now) {
+  if (!keys.size) return;
+  const dt = Math.max(0, Math.min(0.1, (now - keyT) / 1000)); keyT = now;
+  const on = (a, b) => (keys.has(a) || (b && keys.has(b)) ? 1 : 0);
+  if (state.use3D) state.camera.yaw = (state.camera.yaw || 0) + (on("KeyE") - on("KeyQ")) * dt * 1.6;
+  const dx = on("KeyD", "ArrowRight") - on("KeyA", "ArrowLeft"), dy = on("KeyS", "ArrowDown") - on("KeyW", "ArrowUp");
+  if (dx || dy) { const d = panDelta(dx * 700 * dt, dy * 700 * dt); state.camera.x += d.x; state.camera.y += d.y; }
+  requestAnimationFrame(keyStep);
+}
+
+// move/up 은 window 에서 받는다: 드래그 도중 포인터가 HUD 위를 지나거나 캔버스를
+// 잠깐 벗어나도 클릭·선택 상자가 끊기지 않게.
+window.addEventListener("mousemove", (e) => {
+  if (e.target !== canvas && !leftDown && !panDrag) { state.cursorPx = null; return; }
+  state.cursorPx = { x: e.clientX, y: e.clientY };
+  // 버튼을 창 밖에서 뗀 경우 정리.
+  if (e.buttons === 0 && (leftDown || panDrag)) { leftDown = null; panDrag = null; state.dragBox = null; }
   state.cursorTile = state.screenToTile(e.clientX, e.clientY);
   state.cursorTile.x = Math.round(state.cursorTile.x);
   state.cursorTile.y = Math.round(state.cursorTile.y);
-  if (dragging) {
-    const dx = e.clientX - dragStart.x;
-    const dy = e.clientY - dragStart.y;
-    if (Math.abs(dx) + Math.abs(dy) > 4) dragMoved = true;
-    state.camera.x = dragStart.camX - dx / state.camera.zoom;
-    state.camera.y = dragStart.camY - dy / state.camera.zoom;
+  if (leftDown) {
+    const dx = e.clientX - leftDown.x, dy = e.clientY - leftDown.y;
+    if (state.dragBox || Math.abs(dx) + Math.abs(dy) > 6) {
+      state.dragBox = {
+        x0: Math.min(leftDown.x, e.clientX), y0: Math.min(leftDown.y, e.clientY),
+        x1: Math.max(leftDown.x, e.clientX), y1: Math.max(leftDown.y, e.clientY),
+      };
+    }
+  }
+  if (panDrag) {
+    const dx = e.clientX - panDrag.x, dy = e.clientY - panDrag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) panMoved = true;
+    const d = panDelta(dx, dy);
+    state.camera.x = panDrag.camX - d.x;
+    state.camera.y = panDrag.camY - d.y;
   }
 });
-canvas.addEventListener("mouseup", (e) => {
-  if (dragging && !dragMoved) handleClick(e.clientX, e.clientY);
-  dragging = false;
+
+window.addEventListener("mouseup", (e) => {
+  if (e.button === 0 && leftDown) {
+    if (state.dragBox) finishBoxSelect();
+    else handleClick(e.clientX, e.clientY);
+    leftDown = null;
+    state.dragBox = null;
+  } else if (panDrag) {
+    if (!panMoved) handleContextOrder(e.clientX, e.clientY);
+    panDrag = null;
+  }
 });
-canvas.addEventListener("mouseleave", () => { dragging = false; });
+window.addEventListener("blur", () => {
+  leftDown = null; panDrag = null; state.dragBox = null;
+});
+
+// 표식(병력 라벨) 위를 눌렀는가 — 눈에 보이는 것을 누르면 그것이 잡혀야 한다.
+function labelAt(sx, sy, filter) {
+  const rects = state.labelRects || [];
+  for (let i = rects.length - 1; i >= 0; i--) {
+    const r = rects[i];
+    if (sx >= r.x0 && sx <= r.x1 && sy >= r.y0 && sy <= r.y1 && filter(r)) return r;
+  }
+  return null;
+}
 
 canvas.addEventListener("dblclick", (e) => {
-  // Double-click empty area issues a move for selected unit.
-  if (!state.selected || state.selected.kind !== "army") return;
+  // Double-click empty area issues a move for selected unit(s).
+  // 부대를 두 번 누른 것은 선택이지 이동 명령이 아니다.
+  if (labelAt(e.clientX, e.clientY, (r) => r.ownerId === state.you)) return;
   const tile = state.screenToTile(e.clientX, e.clientY);
-  state.sendOrder({ type: "move", armyId: state.selected.id, x: Math.round(tile.x), y: Math.round(tile.y) });
+  const own = state.gameView && state.gameView.armies.some((a) =>
+    a.ownerId === state.you && Math.hypot(a.x - tile.x, a.y - tile.y) <= (a.footprint || 1) + 0.9);
+  if (own) return;
+  issueGroupMoveOrAttack(tile, false);
 });
 
 canvas.addEventListener("wheel", (e) => {
@@ -49,12 +128,132 @@ canvas.addEventListener("wheel", (e) => {
   state.camera.y += before.y - after.y;
 }, { passive: false });
 
+// === 집단 선택/명령 ===========================================================
+
+// 현재 명령 대상 부대 id 목록 (그룹 우선, 없으면 단일 선택).
+function selectedArmyIds() {
+  if (!state.gameView) return [];
+  const mine = (id) => {
+    const a = state.gameView.armies.find((x) => x.id === id);
+    return a && a.ownerId === state.you ? a : null;
+  };
+  const ids = [];
+  if (state.selectedGroup && state.selectedGroup.length) {
+    for (const id of state.selectedGroup) if (mine(id)) ids.push(id);
+  } else if (state.selected && state.selected.kind === "army" && mine(state.selected.id)) {
+    ids.push(state.selected.id);
+  }
+  return ids;
+}
+
+function finishBoxSelect() {
+  if (!state.gameView) return;
+  const b = state.dragBox;
+  const picked = [];
+  for (const a of state.gameView.armies) {
+    if (a.ownerId !== state.you) continue;
+    const s = state.tileToScreen(a.x, a.y);
+    if (s.x >= b.x0 - 4 && s.x <= b.x1 + 4 && s.y >= b.y0 - 4 && s.y <= b.y1 + 4) picked.push(a.id);
+  }
+  if (picked.length === 0) {
+    state.selected = null;
+    state.selectedGroup = null;
+  } else if (picked.length === 1) {
+    state.selected = { kind: "army", id: picked[0] };
+    state.selectedGroup = null;
+  } else {
+    state.selectedGroup = picked;
+    state.selected = { kind: "army", id: picked[0] };
+    state.toast && state.toast(picked.length + "개 부대 선택 — 우클릭으로 이동/공격");
+  }
+  hideStackPicker();
+  window.SAM.updateUI && window.SAM.updateUI();
+}
+
+// 우클릭 즉시 명령: 적 부대/적 도시 → 공격, 그 외 → 진형 오프셋 유지 이동.
+function handleContextOrder(sx, sy) {
+  if (!state.gameView) return;
+  const lab = labelAt(sx, sy, (r) => r.ownerId !== state.you);
+  const foe = lab && state.gameView.armies.find((a) => a.id === lab.id);
+  const tile = foe ? { x: foe.x, y: foe.y } : state.screenToTile(sx, sy);
+  issueGroupMoveOrAttack(tile, true);
+}
+
+function issueGroupMoveOrAttack(tile, allowAttack) {
+  const ids = selectedArmyIds();
+  if (!ids.length) return;
+  const v = state.gameView;
+
+  // 1) 적 부대 타격? (관대한 footprint 히트)
+  let bestA = null, bestD = Infinity;
+  if (allowAttack) {
+    for (const a of v.armies) {
+      if (a.ownerId === state.you) continue;
+      const d = Math.hypot(a.x - tile.x, a.y - tile.y);
+      const hit = Math.max(2.0, (a.footprint || 1) + 0.9);
+      if (d <= hit && d < bestD) { bestD = d; bestA = a; }
+    }
+  }
+  if (bestA) {
+    for (const id of ids) {
+      state.sendOrder({ type: "attack", armyId: id, targetArmyId: bestA.id, x: bestA.x, y: bestA.y });
+    }
+    flashOrderMarker(bestA.x, bestA.y, true);
+    return;
+  }
+
+  // 2) 도시? 내 도시 = 입성 이동, 남의 도시 = 공격.
+  let bestC = null, bestCD = Infinity;
+  for (const c of v.cities) {
+    const d = Math.hypot(c.x - tile.x, c.y - tile.y);
+    if (d <= 2.0 && d < bestCD) { bestCD = d; bestC = c; }
+  }
+  if (bestC && bestC.ownerId !== state.you && allowAttack) {
+    for (const id of ids) {
+      state.sendOrder({ type: "attack", armyId: id, x: bestC.x, y: bestC.y });
+    }
+    flashOrderMarker(bestC.x, bestC.y, true);
+    return;
+  }
+  if (bestC && bestC.ownerId === state.you) {
+    for (const id of ids) {
+      state.sendOrder({ type: "move", armyId: id, x: bestC.x, y: bestC.y });
+    }
+    flashOrderMarker(bestC.x, bestC.y, false);
+    return;
+  }
+
+  // 3) 지형 이동 — 그룹이면 상대 위치(진형)를 유지한 채 평행이동.
+  const armies = ids.map((id) => v.armies.find((a) => a.id === id)).filter(Boolean);
+  if (!armies.length) return;
+  let cx = 0, cy = 0;
+  for (const a of armies) { cx += a.x; cy += a.y; }
+  cx /= armies.length; cy /= armies.length;
+  let maxd = 0;
+  for (const a of armies) maxd = Math.max(maxd, Math.hypot(a.x - cx, a.y - cy));
+  const k = maxd > 5 ? 5 / maxd : 1; // 너무 흩어져 있으면 좁혀서 집결
+  const mw = v.map.width, mh = v.map.height;
+  for (const a of armies) {
+    const gx = Math.max(1, Math.min(mw - 2, Math.round(tile.x + (a.x - cx) * k)));
+    const gy = Math.max(1, Math.min(mh - 2, Math.round(tile.y + (a.y - cy) * k)));
+    state.sendOrder({ type: "move", armyId: a.id, x: gx, y: gy });
+  }
+  flashOrderMarker(tile.x, tile.y, false);
+}
+
+// 명령 지점 표시 (renderer 가 그린다).
+function flashOrderMarker(x, y, attack) {
+  state.orderMarker = { x, y, attack, until: Date.now() + 700 };
+}
+
 // ---- Touch ----
 let touchPoints = new Map();
 let pinchStartDist = 0;
 let pinchStartZoom = 0;
 let lastTap = 0;
 let lastTapPos = null;
+let dragStart = null;
+let dragMoved = false;
 
 canvas.addEventListener("touchstart", (e) => {
   e.preventDefault();
@@ -91,13 +290,14 @@ canvas.addEventListener("touchmove", (e) => {
     const after = state.screenToTile(cx, cy);
     state.camera.x += before.x - after.x;
     state.camera.y += before.y - after.y;
-  } else if (touchPoints.size === 1) {
+  } else if (touchPoints.size === 1 && dragStart) {
     const t = [...touchPoints.values()][0];
     const dx = t.x - dragStart.x;
     const dy = t.y - dragStart.y;
     if (Math.abs(dx) + Math.abs(dy) > 4) dragMoved = true;
-    state.camera.x = dragStart.camX - dx / state.camera.zoom;
-    state.camera.y = dragStart.camY - dy / state.camera.zoom;
+    const d = panDelta(dx, dy);
+    state.camera.x = dragStart.camX - d.x;
+    state.camera.y = dragStart.camY - d.y;
   }
 }, { passive: false });
 
@@ -111,9 +311,9 @@ canvas.addEventListener("touchend", (e) => {
       const isDouble = lastTapPos
         && now - lastTap < 300
         && Math.hypot(t.clientX - lastTapPos.x, t.clientY - lastTapPos.y) < 30;
-      if (isDouble && state.selected && state.selected.kind === "army") {
+      if (isDouble && selectedArmyIds().length) {
         const tile = state.screenToTile(t.clientX, t.clientY);
-        state.sendOrder({ type: "move", armyId: state.selected.id, x: Math.round(tile.x), y: Math.round(tile.y) });
+        issueGroupMoveOrAttack(tile, true);
         lastTap = 0;
       } else {
         handleClick(t.clientX, t.clientY);
@@ -129,7 +329,28 @@ canvas.addEventListener("touchend", (e) => {
 // ---- Click handler: select unit, or apply pending order ----
 function handleClick(sx, sy) {
   if (!state.gameView) return;
-  const tile = state.screenToTile(sx, sy);
+  let tile = state.screenToTile(sx, sy);
+  // 표적 지정 중이면 적 표식을 누른 것도 그 부대를 가리킨 것으로 본다.
+  if (state.pendingOrder) {
+    const lab = labelAt(sx, sy, (r) => r.ownerId !== state.you);
+    const foe = lab && state.gameView.armies.find((a) => a.id === lab.id);
+    if (foe) tile = { x: foe.x, y: foe.y };
+  } else {
+    const lab = labelAt(sx, sy, (r) => r.ownerId === state.you);
+    const same = lab ? state.gameView.armies.filter((a) => a.ownerId === state.you && labelAt(sx, sy, (r) => r.id === a.id)) : [];
+    if (same.length > 1) {            // 표식이 겹쳐 있으면 고르게 한다
+      state.selectedGroup = null;
+      showStackPicker(sx, sy, same);
+      return;
+    }
+    if (lab) {
+      state.selectedGroup = null;
+      state.selected = { kind: "army", id: lab.id };
+      hideStackPicker();
+      window.SAM.updateUI && window.SAM.updateUI();
+      return;
+    }
+  }
   const tx = Math.round(tile.x), ty = Math.round(tile.y);
 
   // Pending rally order: format "rally:<cityId>"
@@ -197,65 +418,32 @@ function handleClick(sx, sy) {
     return;
   }
 
-  // Other army-targeted orders
-  if (state.pendingOrder && state.selected && state.selected.kind === "army") {
-    const armyId = state.selected.id;
-    if (state.pendingOrder === "move" || state.pendingOrder === "attack") {
-      let targetArmyId = null;
-      let goalX = tx, goalY = ty;
-
-      if (state.pendingOrder === "attack") {
-        // 1) Enemy army hit — loose footprint-based, not exact tile.
-        let bestA = null, bestD = Infinity;
-        for (const a of state.gameView.armies) {
-          if (a.ownerId === state.you) continue;
-          const d = Math.hypot(a.x - tile.x, a.y - tile.y);
-          const fp = a.footprint || 1;
-          const hit = Math.max(2.0, fp + 0.9);
-          if (d <= hit && d < bestD) { bestD = d; bestA = a; }
-        }
-        if (bestA) {
-          targetArmyId = bestA.id;
-          goalX = bestA.x; goalY = bestA.y;
-        } else {
-          // 2) Snap to nearest non-friendly city within ~2.5 tile radius so
-          // tapping anywhere on/around a city issues an attack on its center.
-          let bestC = null, bestCD = Infinity;
-          for (const c of state.gameView.cities) {
-            if (c.ownerId === state.you) continue;
-            const d = Math.hypot(c.x - tile.x, c.y - tile.y);
-            if (d <= 2.5 && d < bestCD) { bestCD = d; bestC = c; }
-          }
-          if (bestC) { goalX = bestC.x; goalY = bestC.y; }
-        }
-      } else if (state.pendingOrder === "move") {
-        // Move snap: clicking near a friendly city → move to its center
-        // (player usually wants "garrison this city", not "stand 2 tiles east").
-        let bestC = null, bestCD = Infinity;
-        for (const c of state.gameView.cities) {
-          if (c.ownerId !== state.you) continue;
-          const d = Math.hypot(c.x - tile.x, c.y - tile.y);
-          if (d <= 1.5 && d < bestCD) { bestCD = d; bestC = c; }
-        }
-        if (bestC) { goalX = bestC.x; goalY = bestC.y; }
-      }
-      state.sendOrder({ type: state.pendingOrder, armyId, targetArmyId, x: goalX, y: goalY });
-    } else if (state.pendingOrder === "spy") {
-      state.sendOrder({ type: "spy", x: tx, y: ty });
-    } else if (state.pendingOrder === "merge") {
-      const target = state.gameView.armies.find((a) => a.ownerId === state.you && a.x === tx && a.y === ty && a.id !== armyId);
-      if (target) state.sendOrder({ type: "merge", armyId, intoId: target.id });
+  // Other army-targeted orders (좌클릭 지정 모드 — 그룹에도 적용)
+  if (state.pendingOrder) {
+    const ids = selectedArmyIds();
+    if ((state.pendingOrder === "move" || state.pendingOrder === "attack") && ids.length) {
+      issueGroupMoveOrAttack(tile, state.pendingOrder === "attack");
+      state.pendingOrder = null;
+      window.SAM.updateUI && window.SAM.updateUI();
+      return;
     }
-    state.pendingOrder = null;
-    window.SAM.updateUI && window.SAM.updateUI();
-    return;
+    if (state.selected && state.selected.kind === "army") {
+      const armyId = state.selected.id;
+      if (state.pendingOrder === "spy") {
+        state.sendOrder({ type: "spy", x: tx, y: ty });
+      } else if (state.pendingOrder === "merge") {
+        const target = state.gameView.armies.find((a) => a.ownerId === state.you && a.x === tx && a.y === ty && a.id !== armyId);
+        if (target) state.sendOrder({ type: "merge", armyId, intoId: target.id });
+      }
+      state.pendingOrder = null;
+      window.SAM.updateUI && window.SAM.updateUI();
+      return;
+    }
   }
 
   // Selection: priority — own army on tile > city on tile > nothing.
   // Hit radius scales with army footprint (big armies are visually big) and the
   // current zoom level (smaller zoom → wider tap target so phones are usable).
-  // 2026-05: bumped baseline 1.2 → 2.0, plus footprint-aware reach so taps near
-  // a unit's edge still register.
   const own = state.gameView.armies.filter((a) => a.ownerId === state.you);
   const minHitR = state.camera.zoom < 18 ? 2.6 : 2.0;
   const candidates = [];
@@ -265,6 +453,7 @@ function handleClick(sx, sy) {
     const hit = Math.max(minHitR, fp + 0.9);
     if (d <= hit) candidates.push({ a, d });
   }
+  state.selectedGroup = null;
   if (candidates.length > 1) {
     // Multiple own armies near the tap — show a chooser so the player can pick.
     candidates.sort((x, y) => x.d - y.d);
@@ -287,7 +476,7 @@ function handleClick(sx, sy) {
 //
 // When a click lands on more than one own army (stacked at a city, merging, etc.)
 // we float a small chooser at the tap position. Picking an entry sets selection
-// and dismisses; tapping outside also dismisses.
+// and dismisses; tapping outside also dismisses. "전체 선택" grabs the stack as a group.
 let _stackEl = null;
 function ensureStackEl() {
   if (_stackEl) return _stackEl;
@@ -318,7 +507,7 @@ function hideStackPicker() {
 function showStackPicker(sx, sy, armies) {
   const el = ensureStackEl();
   // Position near tap, clamped to viewport.
-  const w = 220, h = Math.min(40 + armies.length * 30, 260);
+  const w = 220, h = Math.min(70 + armies.length * 30, 290);
   const px = Math.min(window.innerWidth - w - 8, Math.max(8, sx + 8));
   const py = Math.min(window.innerHeight - h - 8, Math.max(8, sy + 8));
   el.style.left = px + "px";
@@ -331,6 +520,11 @@ function showStackPicker(sx, sy, armies) {
              siege: "공략", hunt: "사냥", auto: "위임" })[k] || k;
   };
   el.innerHTML = `<div style="color:#cba; font-size:11px; padding:2px 4px 6px">부대 선택</div>`
+    + `<button data-stack-all="1" style="
+        display:block; width:100%; text-align:left;
+        background:#3a3020; border:1px solid #6b5a3a; color:#ffe8b0;
+        padding:6px 8px; margin:2px 0; border-radius:4px; cursor:pointer;
+        font-weight:600;">⚑ 전체 선택 (${armies.length}개 부대)</button>`
     + armies.map((a, i) => `
       <button data-stack-idx="${i}" style="
         display:block; width:100%; text-align:left;
@@ -339,6 +533,14 @@ function showStackPicker(sx, sy, armies) {
         <div style="font-weight:600">${a.name}</div>
         <div style="font-size:11px; color:#aa9870">${labelType(a.type)} · ${a.strength.toLocaleString()} · ${polTag(a.policy)}</div>
       </button>`).join("");
+  const allBtn = el.querySelector("button[data-stack-all]");
+  if (allBtn) allBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    state.selectedGroup = armies.map((a) => a.id);
+    state.selected = { kind: "army", id: armies[0].id };
+    window.SAM.updateUI && window.SAM.updateUI();
+    hideStackPicker();
+  };
   el.querySelectorAll("button[data-stack-idx]").forEach((b) => {
     b.onclick = (ev) => {
       ev.stopPropagation();
@@ -346,6 +548,7 @@ function showStackPicker(sx, sy, armies) {
       const a = armies[idx];
       if (a) {
         state.selected = { kind: "army", id: a.id };
+        state.selectedGroup = null;
         window.SAM.updateUI && window.SAM.updateUI();
       }
       hideStackPicker();
