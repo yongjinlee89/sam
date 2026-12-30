@@ -2064,23 +2064,25 @@ function drawMinimap(view) {
 
   const sx = W / m.width, sy = H / m.height;
 
-  // Fog of war: dim tiles that are not currently visible.
+  // Fog of war: 지금 보이지 않는 칸을 덮는다. 전장은 그늘로, 전국 지도는 빈 종이색으로.
+  // (예전 방식은 지형까지 함께 뚫어 시야 안이 투명해졌다.)
   if (view.vis) {
     const v = view.vis;
-    miniCtx.fillStyle = "rgba(196,182,150,0.72)";
-    // Cheap shading: draw a translucent fog over the whole map, then punch holes for
-    // visible tiles. We approximate by sampling every few tiles for speed on big maps.
-    miniCtx.fillRect(0, 0, W, H);
+    miniCtx.fillStyle = view.mode === "battle" ? "rgba(26,30,38,0.62)" : "rgba(196,182,150,0.72)";
     const step = Math.max(1, Math.floor(m.width / 200));
-    miniCtx.globalCompositeOperation = "destination-out";
     for (let y = 0; y < m.height; y += step) {
-      for (let x = 0; x < m.width; x += step) {
-        if (v[y * m.width + x] === 2) {
-          miniCtx.fillRect(x * sx, y * sy, sx * step, sy * step);
+      let run = -1;                       // 가로로 이어진 칸은 한 번에 칠한다
+      for (let x = 0; x <= m.width; x += step) {
+        const dark = x < m.width && v[y * m.width + x] !== 2;
+        if (dark && run < 0) run = x;
+        else if (!dark && run >= 0) {
+          const x0 = Math.floor(run * sx), y0 = Math.floor(y * sy);
+          miniCtx.fillRect(x0, y0, Math.floor(x * sx) - x0, Math.floor((y + step) * sy) - y0);
+          run = -1;
         }
       }
+      if (run >= 0) { const x0 = Math.floor(run * sx), y0 = Math.floor(y * sy); miniCtx.fillRect(x0, y0, W - x0, Math.floor((y + step) * sy) - y0); }
     }
-    miniCtx.globalCompositeOperation = "source-over";
   }
 
   // Cities — small colored squares on top.

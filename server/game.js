@@ -655,7 +655,9 @@ function stepArmies(game, dt) {
         // 진형 보정: 장사진(종대) ×1.3, 방원진 ×0.68. 재정렬 중엔 ×0.6.
         const formMove = formMod.moveMulOf(a, game.simTime);
         const tilePerDay = 30 * seasonMove * weatherMove * formMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
-        const tileSec = SEC_PER_DAY / Math.max(0.001, tilePerDay);
+        // 전장에서는 한 걸음의 실제 길이(대각선·오르내린 높이)만큼 시간이 걸린다.
+        const stepLen = map.elev ? withHeight(game, a, next, Math.hypot(next.x - a.x, next.y - a.y)) : 1;
+        const tileSec = SEC_PER_DAY * stepLen / Math.max(0.001, tilePerDay);
 
         const need = (1 - a.moveProgress) * tileSec;
         if (remaining >= need) {
@@ -753,6 +755,13 @@ function collapseCheck(game, u) {
   }
 }
 
+// 높이까지 넣은 두 지점의 거리. plan = 평면 거리.
+function withHeight(game, a, b, plan) {
+  const E = game.map.elev; if (!E) return plan;
+  const w = game.map.width, dh = E[a.y * w + a.x] - E[b.y * w + b.x];
+  return Math.sqrt(plan * plan + dh * dh);
+}
+
 function stepCombat(game, dt) {
   game._combatTick = ((game._combatTick || 0) + 1) | 0;
   const armies = game.armies.filter((a) => a.alive);
@@ -782,7 +791,7 @@ function stepCombat(game, dt) {
           const B = armies[j];
           // 휴전/동맹 중인 세력끼리는 접촉해도 교전하지 않는다.
           if (!game.isHostile(A.ownerId, B.ownerId)) continue;
-          const d = distance(A, B);
+          const d = withHeight(game, A, B, distance(A, B));
           const eng = engagementDistance(A, B);
           if (d > eng) continue;
           if (d <= Math.max(2, eng - 1)) {      // 전열 접촉
@@ -1133,9 +1142,10 @@ function ownCity(game, playerId, cityId) {
 
 function orderMove(game, playerId, { armyId, x, y }) {
   const a = ownArmy(game, playerId, armyId); if (!a) return;
-  const goal = { x: Math.round(x), y: Math.round(y) };
-  const path = findPath(game.map, { x: a.x, y: a.y }, goal);
+  let goal = { x: Math.round(x), y: Math.round(y) };
+  let path = findPath(game.map, { x: a.x, y: a.y }, goal);
   if (!path) return;
+  if (game.battle && path.length) { path = battleMod.queueInPass(game, a, path); goal = path[path.length - 1]; }
   a.path = path; a.moveProgress = 0; a.target = goal; a.state = "march";
   if (path.length) a.facing = Math.atan2(path[0].y - a.y, path[0].x - a.x);
   policyMod.bumpToManual(a);

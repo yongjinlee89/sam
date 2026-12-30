@@ -127,7 +127,10 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   const form = formationMod.combatMods(att, def, game ? game.simTime : 0);
 
   // Baseline fort bonus per level — 0.10 → 0.12 (still meaningful, less harsh).
-  let fortBonus = def.fortLevel ? 1.0 + 0.12 * def.fortLevel : 1.0;
+  // 전투 모드: 수비력은 교환비에 제곱으로 들어간다(내 손실↓ × 적 손실↑). 전국 모드의
+  // 성벽·향토 보정을 그대로 곱하면 본영 안은 1:26 의 철옹성이 되므로 훨씬 작게 잡는다.
+  const field = !!(game && game.battle);
+  let fortBonus = def.fortLevel ? 1.0 + (field ? 0.07 : 0.12) * def.fortLevel : 1.0;
 
   // Defender on their own city tile gets stacked bonuses on top of the baseline:
   // stone-walls add +0.08/level (so walls go from +0.10 base → +0.18 effective),
@@ -144,17 +147,18 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
     //   cityDefMul = 1.42
     //   → 2.76× per soldier (vs 3.41× over-buff, vs 2.35× original)
     fortBonus += 0.10 * walls;
-    if (defenderCity.isCapital) fortBonus += 0.22;
+    if (defenderCity.isCapital) fortBonus += field ? 0.08 : 0.22;
     if (defenderCity.buildings && defenderCity.buildings.watchtower > 0) {
       fortBonus += 0.06 * defenderCity.buildings.watchtower;
     }
-    cityDefMul = 1.42;
+    cityDefMul = field ? 0.86 : 1.42;     // 전장의 본영은 목책뿐 (타일 자체의 ×1.2 는 그대로)
   }
 
   // Overextension: an attacker far from any of own cities fights at -25%.
   // Defender is always at home theater (they ARE the home), so only attacker
   // carries this penalty.
-  const overExtend = game ? overExtendPenalty(game, att) : 1.0;
+  // 전장은 보급·화살로 원정의 부담을 따로 치르므로 여기서 또 깎지 않는다.
+  const overExtend = game && !field ? overExtendPenalty(game, att) : 1.0;
 
   // 장수 보정 (2026-05): 무력 drives attack, 통솔 drives defense. Stats are
   // centered at 60 — a legendary 97-무력 commander adds ~+15% attack, a poor

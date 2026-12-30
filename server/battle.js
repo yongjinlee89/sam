@@ -9,6 +9,7 @@
 // 은신 판정). 규칙 분기는 game.js 가 game.battle 플래그로 한다.
 
 const { TERRAIN } = require("./map");
+const { tileElevations } = require("../public/js/terrain-height");
 
 function rngFromSeed(seed) {
   let s = seed >>> 0;
@@ -187,7 +188,9 @@ function generateBattlefield(width, height, seed) {
 
   for (const s of [campA, campB, ...villages]) set(s.x, s.y, "city");
 
-  return { map: { width, height, tiles }, sites: { camps: [campA, campB], villages } };
+  const map = { width, height, tiles };
+  map.elev = tileElevations(map);      // 타일별 높이 — 행군·교전·사격 거리에 쓴다
+  return { map, sites: { camps: [campA, campB], villages } };
 }
 
 // 초기 편제. dx 는 "전방(적 방향)" 기준 — 동쪽 진영은 부호가 뒤집힌다.
@@ -257,6 +260,38 @@ function isGorge(map, x, y) {
   return (wall(0, 1) && wall(0, -1)) || (wall(1, 0) && wall(-1, 0));
 }
 
+// 산 사이에 끼어 부대 둘이 나란히 설 수 없는 곳 (넓은 관도까지 포함 — 폭 약 12칸 이하).
+function isPass(map, x, y) {
+  const wall = (dx, dy) => {
+    for (let r = 1; r <= 6; r++) {
+      const px = x + dx * r, py = y + dy * r;
+      if (px < 0 || py < 0 || px >= map.width || py >= map.height) return false;
+      if (WALL[map.tiles[py * map.width + px]]) return true;
+    }
+    return false;
+  };
+  return !!WALL[map.tiles[y * map.width + x]] || (wall(0, 1) && wall(0, -1)) || (wall(1, 0) && wall(-1, 0));
+}
+
+// 좁은 길목에서는 같은 자리에 겹쳐 서지 않고, 먼저 간 아군 뒤에 차례로 늘어선다:
+// 도착점에 이미 아군이 있으면(또는 가는 중이면) 제 행군로를 그만큼 뒤에서 끊는다.
+const QUEUE_GAP = 4.5;
+function queueInPass(game, a, path) {
+  if (!game.battle || !path.length) return path;
+  const goal = path[path.length - 1];
+  if (game.cityAt(goal.x, goal.y) || !isPass(game.map, goal.x, goal.y)) return path;
+  const spots = [];
+  for (const b of game.armies) {
+    if (!b.alive || b === a || b.ownerId !== a.ownerId || b.state === "retreat") continue;
+    spots.push(b.path && b.path.length ? b.path[b.path.length - 1] : b);
+  }
+  for (let n = path.length; n > 0; n--) {
+    const e = path[n - 1];
+    if (!spots.some((s) => Math.hypot(s.x - e.x, s.y - e.y) < QUEUE_GAP)) return path.slice(0, n);
+  }
+  return path;
+}
+
 // 관찰자(viewerId)가 실제로 볼 수 있는 적 부대 목록 — 봇 AI 용.
 // 플레이어 시야 규칙(부대/본영 시야 반경 + 숲 은신)을 그대로 따른다: 봇도 속는다.
 function visibleEnemies(game, viewerId) {
@@ -287,5 +322,5 @@ function visibleEnemies(game, viewerId) {
 
 module.exports = {
   generateBattlefield, ROSTER, BOT_TROOP_MULT, findOpenTile,
-  isConcealed, visibleEnemies, isGorge, REVEAL_R,
+  isConcealed, visibleEnemies, isGorge, isPass, queueInPass, REVEAL_R,
 };

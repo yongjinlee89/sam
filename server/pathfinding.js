@@ -133,6 +133,10 @@ function findPath(map, start, goal, opts = {}) {
       const t = tileAt(map, nx, ny);
       if (!t) continue;
       let stepCost = t.moveCost * ((dx !== 0 && dy !== 0) ? 1.41421 : 1.0);
+      if (map.elev) {              // 비탈길은 평면보다 길다 — 오르내린 높이까지 거리로 친다
+        const dh = map.elev[nKey] - map.elev[cur.key];
+        stepCost = t.moveCost * Math.sqrt((dx !== 0 && dy !== 0 ? 2 : 1) + dh * dh);
+      }
       if (!isFinite(stepCost)) continue;
       // Danger-aware routing (2026-05): opts.avoid = [{x, y, r, cost}] zones.
       // Tiles inside a zone get an additive penalty so the route bends around

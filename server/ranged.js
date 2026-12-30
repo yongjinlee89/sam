@@ -22,20 +22,29 @@ const WEATHER_MUL = { rain: 0.55, storm: 0.2, wind: 0.7, fog: 0.7, snow: 0.8 };
 const AMMO_PER_SEC = 0.75;           // 화살통 100% ≈ 연속 사격 2.2일
 const RETARGET_SEC = 1;
 
-function rangeOf(game, a) {
+function rangeOf(game, a, t) {
   const def = RANGED[a.type];
   if (!def) return 0;
-  const id = tileAt(game.map, a.x, a.y)?.id;
-  const high = id === "hill" ? 1.2 : id === "mountain" ? 1.6 : 0;
-  return def.range + (def.arc ? high : high * 0.5);
+  // 내려다보고 쏘면 멀리 가고, 올려다보고 쏘면 짧아진다 (표적이 없으면 평지 기준).
+  const up = elevAt(game, a) - (t ? elevAt(game, t) : 0);
+  return def.range + Math.max(-2, Math.min(2.5, up * (def.arc ? 0.7 : 0.35)));
 }
+function elevAt(game, p) { const m = game.map; return m.elev ? m.elev[p.y * m.width + p.x] : 0; }
+// 높이까지 넣은 직선거리
+function dist3(game, a, b) { return Math.hypot(b.x - a.x, b.y - a.y, elevAt(game, b) - elevAt(game, a)); }
 
-// 봉우리가 사이를 가로막으면 쏠 수 없다.
-function blocked(map, a, b) {
+// 사이의 땅이 화살이 지나는 높이보다 솟아 있으면 쏠 수 없다.
+// 궁병은 포물선이라 능선을 넘기지만, 노병은 곧게 쏘아 언덕 하나에도 막힌다.
+function blocked(game, a, b) {
+  const map = game.map;
   const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
   for (let i = 1; i < n; i++) {
     const x = Math.round(a.x + (b.x - a.x) * i / n), y = Math.round(a.y + (b.y - a.y) * i / n);
-    if (map.tiles[y * map.width + x] === "peak") return true;
+    if (!map.elev) { if (map.tiles[y * map.width + x] === "peak") return true; continue; }
+    const f = i / n, D = Math.hypot(b.x - a.x, b.y - a.y);
+    const lob = RANGED[a.type].arc ? 0.6 + D * 0.24 : 0.15;
+    const line = elevAt(game, a) * (1 - f) + elevAt(game, b) * f + 0.15 + lob * 4 * f * (1 - f);
+    if (map.elev[y * map.width + x] > line) return true;
   }
   return false;
 }
@@ -49,13 +58,13 @@ function canShoot(game, a) {
 }
 
 function pickTarget(game, a, armies) {
-  const R = rangeOf(game, a);
+  const R = RANGED[a.type].range + 2.5;
   let best = null, bestScore = -Infinity;
   for (const b of armies) {
     if (!b.alive || Math.abs(b.x - a.x) > R || Math.abs(b.y - a.y) > R) continue;
     if (!game.isHostile(a.ownerId, b.ownerId)) continue;
-    const d = Math.hypot(b.x - a.x, b.y - a.y);
-    if (d > R || battleMod.isConcealed(game, b, a.ownerId) || blocked(game.map, a, b)) continue;
+    const d = dist3(game, a, b);
+    if (d > rangeOf(game, a, b) || battleMod.isConcealed(game, b, a.ownerId) || blocked(game, a, b)) continue;
     // 가까운 적 우선, 상성 좋은 적 가산, 아군과 뒤엉킨 적은 피한다.
     let s = -d + (RANGED[a.type].vs[b.type] || 1) * 2;
     if (inMelee(game, b)) s -= 3;
@@ -89,10 +98,10 @@ function stepRanged(game, dt, hooks) {
     const tile = tileAt(game.map, t.x, t.y)?.id;
     const cover = tile === "forest" ? 0.5 : tile === "mountain" || tile === "hill" ? 0.85 : 1;
     const city = game.cityAt(t.x, t.y);
-    const walls = city && city.ownerId === t.ownerId ? 0.4 : 1;
-    const fort = 1 - 0.15 * (t.fortLevel || 0);
+    const walls = city && city.ownerId === t.ownerId ? (game.battle ? 0.75 : 0.4) : 1;   // 목책은 성벽이 아니다
+    const fort = 1 - (game.battle ? 0.1 : 0.15) * (t.fortLevel || 0);
     const form = t.formation === "bangwon" ? 0.7 : t.formation === "jangsa" ? 0.85 : t.formation === "eorin" ? 1.1 : 1;
-    const far = 1 - 0.35 * Math.min(1, Math.hypot(t.x - a.x, t.y - a.y) / rangeOf(game, a));
+    const far = 1 - 0.35 * Math.min(1, dist3(game, a, t) / rangeOf(game, a, t));
     const skill = (0.7 + a.training / 100 * 0.55) * (0.6 + a.morale / 100 * 0.5) * (1 - a.fatigue / 100 * 0.35)
       * (a._gen ? Math.max(0.85, 1 + (a._gen.lead - 60) * 0.004) : 1);
     // 한 번에 쏠 수 있는 인원에는 한계가 있다 — 대군일수록 효율 체감.

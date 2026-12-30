@@ -332,7 +332,7 @@ function cavalryLow() {
 const uTime = { value: 0 };
 const VERT_DECL = `
 attribute vec3 aCol; attribute vec4 aMat; attribute vec2 aPiv;
-uniform float uTime, uMarch, uFight, uPhase, uShoot, uExt, uCav, uH; uniform vec2 uFoe; uniform vec3 uTint;
+uniform float uTime, uMarch, uFight, uPhase, uShoot, uExt, uCav, uH, uFold; uniform vec2 uFoe; uniform vec3 uTint;
 varying vec3 vCol; varying float vMetal;
 float sHash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 `;
@@ -348,7 +348,7 @@ float ft = uTime * (3.2 + iH * 2.0) + iH * 6.283;
 // 앞줄(적 쪽)은 창을 내지르고, 뒷줄은 창을 세운 채 밀며 기다린다.
 float front = 1.0;
 #ifdef USE_INSTANCING
-  front = smoothstep(-0.25, 0.75, dot(instanceMatrix[3].xz, uFoe) / uExt);
+  front = smoothstep(-0.25, 0.75, dot(instanceMatrix[3].xz, uFoe) / uExt + uFold);
 #endif
 float act = uFight * front;
 float hit = pow(max(0.0, sin(ft)), 3.0) * act;
@@ -399,7 +399,7 @@ function patchSoldier(shader, u, depth) {
 function soldierMaterial(colorHex) {
   const tint = new THREE.Color(colorHex);
   const u = { uTint: { value: tint }, uMarch: { value: 0 }, uFight: { value: 0 }, uPhase: { value: 0 },
-    uShoot: { value: 0 }, uExt: { value: 1 }, uCav: { value: 0 }, uH: { value: 1 }, uFoe: { value: new THREE.Vector2(1, 0) } };
+    uShoot: { value: 0 }, uExt: { value: 1 }, uCav: { value: 0 }, uH: { value: 1 }, uFold: { value: 0 }, uFoe: { value: new THREE.Vector2(1, 0) } };
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
   m.onBeforeCompile = (sh) => {
     patchSoldier(sh, u, false);

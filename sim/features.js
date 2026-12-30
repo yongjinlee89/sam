@@ -701,6 +701,54 @@ console.log("\n=== 전투 모드 ===");
     check("붙잡힌 궁병은 보병에게 진다", 2000 - d.A.strength > 2000 - d.B.strength, `궁 ${d.A.strength} / 보 ${d.B.strength}`);
   }
 
+  // 본영 수비 보정: 유리하되 철옹성은 아니다. 양측 4000 보병, 같은 조건으로 교환비를 잰다.
+  {
+    const ratio = (inCamp) => {
+      const q = mk(), camp = q.cities.find((c) => c.isCapital && c.ownerId === "p2");
+      for (let y = camp.y - 8; y <= camp.y + 8; y++) for (let x = camp.x - 16; x <= camp.x + 8; x++) {
+        if (x < 0 || y < 0 || x >= 160 || y >= 100 || (x === camp.x && y === camp.y)) continue;
+        q.map.tiles[y * 160 + x] = "plain"; q.map.elev[y * 160 + x] = 0;
+      }
+      q.map.elev[camp.y * 160 + camp.x] = 0;
+      q.armies.length = 0; q.weather = { kind: "clear", daysLeft: 30 };
+      const px = inCamp ? camp.x : camp.x - 8;
+      const D = placeArmy(q, "p2", px, camp.y, { id: "d1", strength: 4000, state: inCamp ? "fortified" : "defend" });
+      if (inCamp) D.fortLevel = 1;
+      D.facing = Math.PI;
+      const A = placeArmy(q, "p1", px - 3, camp.y, { id: "d2", strength: 4000, state: "attack" });
+      A.facing = 0; A.path = []; A.target = null;
+      for (let i = 0; i < 300; i++) q.tick(100);
+      return (4000 - A.strength) / Math.max(1, 4000 - D.strength);
+    };
+    const open = ratio(false), camp = ratio(true);
+    check("본영 안 수비가 평지보다 유리하다", camp > open, `${camp.toFixed(1)} / ${open.toFixed(1)}`);
+    check("그래도 본영은 철옹성이 아니다 (교환비 6 미만)", camp < 6, camp.toFixed(1));
+  }
+
+  // 높이도 거리다: 같은 평면 거리라도 비탈길은 더 멀고, 오르는 데 더 걸린다.
+  {
+    const q = mk(), w = 160;
+    const { findPath } = require("../server/pathfinding.js");
+    const flat = { width: 9, height: 3, tiles: new Array(27).fill("plain"), elev: new Float32Array(27) };
+    flat.elev[1 * 9 + 4] = 5; flat.elev[0 * 9 + 4] = 5;           // 가운데 능선, 아래쪽만 평지
+    const p = findPath(flat, { x: 0, y: 1 }, { x: 8, y: 1 });
+    check("길찾기가 높은 능선을 피해 돈다", p.some((s) => s.x === 4 && s.y === 2), JSON.stringify(p.map((s) => [s.x, s.y])));
+    check("전장에는 타일별 높이가 있다", q.map.elev && q.map.elev.length === w * 100 && Math.max(...q.map.elev) > 3);
+  }
+
+  // 좁은 길목: 여러 부대를 한 점에 보내도 포개지지 않고 줄지어 선다.
+  {
+    const q = mk(), m = q.map;
+    q.armies = q.armies.filter((a) => a.ownerId === "p1" && a.battleRole !== "guard").slice(0, 4);
+    let spot = null;
+    for (let x = 40; x < 60 && !spot; x++) for (let y = 5; y < 95; y++) if (battleMod.isGorge(m, x, y) && !q.cityAt(x, y)) { spot = { x, y }; break; }
+    for (const a of q.armies) applyOrder(q, "p1", { type: "move", armyId: a.id, x: spot.x, y: spot.y });
+    const ends = q.armies.map((a) => a.path[a.path.length - 1]);
+    let minD = 99;
+    ends.forEach((a, i) => ends.forEach((b, j) => { if (j > i) minD = Math.min(minD, Math.hypot(a.x - b.x, a.y - b.y)); }));
+    check("협곡에서는 부대가 줄지어 선다", minD >= 4.5, `최소 간격 ${minD.toFixed(1)}`);
+  }
+
   const g2 = mk();
   for (const a of g2.armies) if (a.ownerId === "p2") { a.alive = false; a.strength = 0; }
   for (let i = 0; i < 5 && !g2.won; i++) g2.tick(100);
