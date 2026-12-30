@@ -657,7 +657,7 @@ console.log("\n=== 전투 모드 ===");
   eye.x = wood.x + 2;
   check("2칸까지 다가가면 드러난다", battleMod.isConcealed(g, foe, "p1") === false);
 
-  // 무용: 돌격 대기시간, 고무 사기, 일기토 승패, 연쇄 패주.
+  // 무용: 돌격 대기시간, 고무 사기, 연쇄 패주.
   {
     const q = mk(), spot = quietSpot(q); q.armies.length = 0;
     const A = placeArmy(q, "p1", spot.x, spot.y, { id: "v1", strength: 2000, state: "defend" });
@@ -667,11 +667,7 @@ console.log("\n=== 전투 모드 ===");
     A.morale = A2.morale = B.morale = 60;
     check("돌격 발동 후 대기시간", go({ kind: "charge" }).ok === true && go({ kind: "charge" }).ok === false);
     check("고무가 주변 아군 사기를 올린다", go({ kind: "rally" }).ok && A2.morale > 60 && go({ kind: "rally" }).ok === false, String(A2.morale));
-    check("장수 없이는 일기토 불가", go({ kind: "duel" }).ok === false);
-    A._gen = { war: 95, lead: 80, int: 50 }; A.generalName = "관우"; B._gen = { war: 90, lead: 70, int: 50 }; B.generalName = "안량";
-    A.morale = B.morale = 60;
-    const r = go({ kind: "duel" });
-    check("일기토는 승패를 가른다", r.ok && (A.morale > 60) !== (B.morale > 60), `${A.morale}/${B.morale}`);
+    check("일기토는 없앴다 (명령을 보내도 거절)", go({ kind: "duel" }).ok === false);
     check("남의 부대로는 명령 불가", applyOrder(q, "p1", { type: "valor", armyId: "v3", kind: "charge" }).ok === false);
   }
 
@@ -682,7 +678,7 @@ console.log("\n=== 전투 모드 ===");
       q.armies.length = 0; q.weather = { kind: "clear", daysLeft: 30 };
       for (let dy = -9; dy <= 9; dy++) for (let dx = -9; dx <= 9; dx++) {
         const px = spot.x + dx, py = spot.y + dy;
-        if (px >= 0 && py >= 0 && px < 160 && py < 100) q.map.tiles[py * 160 + px] = "plain";
+        if (px >= 0 && py >= 0 && px < 160 && py < 100) { q.map.tiles[py * 160 + px] = "plain"; q.map.elev[py * 160 + px] = 0; }   // 높이도 평평하게 (사거리가 고저차를 탄다)
       }
       const A = placeArmy(q, "p1", spot.x, spot.y, { id: "s1", strength: 2000, state: "defend" });
       A.type = type; A.ammo = 100;
@@ -743,7 +739,8 @@ console.log("\n=== 전투 모드 ===");
     let spot = null;
     for (let x = 40; x < 60 && !spot; x++) for (let y = 5; y < 95; y++) if (battleMod.isGorge(m, x, y) && !q.cityAt(x, y)) { spot = { x, y }; break; }
     for (const a of q.armies) applyOrder(q, "p1", { type: "move", armyId: a.id, x: spot.x, y: spot.y });
-    const ends = q.armies.map((a) => a.path[a.path.length - 1]);
+    check("먼 협곡으로도 이동 명령이 모두 먹힌다", q.armies.every((a) => a.path.length > 0));
+    const ends = q.armies.filter((a) => a.path.length).map((a) => a.path[a.path.length - 1]);
     let minD = 99;
     ends.forEach((a, i) => ends.forEach((b, j) => { if (j > i) minD = Math.min(minD, Math.hypot(a.x - b.x, a.y - b.y)); }));
     check("협곡에서는 부대가 줄지어 선다", minD >= 4.5, `최소 간격 ${minD.toFixed(1)}`);
@@ -753,6 +750,81 @@ console.log("\n=== 전투 모드 ===");
   for (const a of g2.armies) if (a.ownerId === "p2") { a.alive = false; a.strength = 0; }
   for (let i = 0; i < 5 && !g2.won; i++) g2.tick(100);
   check("적 전멸 시 승리", g2.won === "p1", String(g2.won));
+}
+
+// --- 전투 물리: 접촉면·협공·화살·밀림·비탈 --------------------------------------
+console.log("\n[전투 물리]");
+{
+  const phys = require("../server/physics.js");
+  // 아무것도 없는 평지에 부대만 세운다. specs: [편, dx, dy, 병력, 병종, 진형, 상태]
+  const field = (specs, gorge) => {
+    const g = createGame({ width: 160, height: 100, factions: [{ id: "p1", name: "a", color: "#f00" }, { id: "p2", name: "b", color: "#00f" }], botDifficulty: "normal", mode: "battle" });
+    const m = g.map; m.tiles.fill("plain"); m.elev.fill(0); if (m.steep) m.steep.fill(0);
+    g.cities = g.cities.filter((c) => c.isCapital); for (const c of g.cities) m.tiles[c.y * 160 + c.x] = "city";
+    if (gorge) for (let x = 70; x <= 90; x++) for (let y = 30; y < 70; y++) if (Math.abs(y - 50) > gorge) { m.tiles[y * 160 + x] = "mountain"; m.elev[y * 160 + x] = 4; }
+    g.weather = { kind: "clear", daysLeft: 99 };
+    const tm = JSON.stringify(g.armies.find((a) => a.type === "infantry" && a.battleRole !== "guard"));
+    const put = (id, own, x, y, n, type, form, state) => Object.assign(JSON.parse(tm), { id, name: id, ownerId: own, x, y, strength: n, maxStrength: n, type: type || "infantry", formation: form || "eorin", state: state || "attack", facing: own === "p1" ? 0 : Math.PI, path: [], target: null, _gen: null, generalName: null, ammo: 100, morale: 80, fatigue: 0, training: 60, trail: [] });
+    const T = specs.map((s, i) => put("t" + i, s[0], 80 + s[1], 50 + s[2], s[3], s[4], s[5], s[6]));
+    g.armies = T.concat([put("z1", "p1", 3, 3, 3000, null, null, "defend"), put("z2", "p2", 150, 95, 3000, null, null, "defend")]);
+    return { g, T };
+  };
+  const fight = (specs, secs, gorge, times) => {
+    let a = 0, b = 0; const n = times || 4;
+    for (let k = 0; k < n; k++) { const { g, T } = field(specs, gorge); for (let i = 0; i < secs * 5; i++) g.tick(100); T.forEach((t, i) => { const lost = specs[i][3] - (t.alive ? t.strength : 0); if (t.ownerId === "p1") a += lost; else b += lost; }); }
+    return [a / n, b / n];
+  };
+  const wide = fight([["p1", -2, 0, 3000], ["p2", 2, 0, 3000]], 40), narrow = fight([["p1", -2, 0, 3000], ["p2", 2, 0, 3000]], 40, 1);
+  check("맞닿은 면이 넓을수록 피해가 빠르게 는다", wide[0] + wide[1] > (narrow[0] + narrow[1]) * 1.8, `평지 ${Math.round(wide[0] + wide[1])} / 협곡 ${Math.round(narrow[0] + narrow[1])}`);
+  check("접촉 폭 3배면 피해는 3배보다 크다", phys.engaged(9, 9) > phys.engaged(3, 3) * 3, `${phys.engaged(9, 9)} / ${phys.engaged(3, 3)}`);
+  const pin = fight([["p1", -2, 0, 1500], ["p1", 2, -3, 1500], ["p2", 2, 0, 3000]], 40, 0, 8);
+  check("같은 병력이면 두 면에서 치는 쪽이 이긴다", pin[1] > pin[0], `아군 -${Math.round(pin[0])} / 적 -${Math.round(pin[1])}`);
+  {
+    const { g, T } = field([["p1", -1, 0, 3000], ["p2", 1, 0, 3000]]); let first = 0;
+    for (let i = 0; i < 10; i++) g.tick(100); first = T[0]._touch;
+    for (let i = 0; i < 150; i++) g.tick(100);
+    check("접촉면은 시간이 가며 흘러 넓어진다", first > 0 && T[0]._touch > first * 1.3, `${first} → ${T[0]._touch}`);
+  }
+  {
+    // 화살은 날아가는 동안 표적이 비키면 빗나간다.
+    const shoot = (dodge) => { const { g, T } = field([["p1", -3, 0, 2500, "archer", "eorin", "defend"], ["p2", 3, 0, 2500, "infantry", "eorin", "defend"]]);
+      let seen = 0; for (let i = 0; i < 40 && !seen; i++) { g.tick(100); seen = (g._volleys || []).length; }
+      const before = T[1].strength; if (dodge) T[1].y += 6;
+      const until = g._volleys && g._volleys[0] ? g._volleys[0].at : 0; while (g.simTime <= until) g.tick(100);
+      return { seen, lost: before - T[1].strength }; };
+    const hit = shoot(false), miss = shoot(true);
+    check("화살은 날아가서 맞는다", hit.seen > 0 && hit.lost > 0, JSON.stringify(hit));
+    check("비켜 선 부대에는 빗나간다", miss.lost < hit.lost * 0.3, `${miss.lost} / ${hit.lost}`);
+  }
+  {
+    const { g, T } = field([["p1", -1, 0, 8000], ["p2", 1, 0, 2000, "infantry", "eorin", "defend"]]); const x0 = T[1].x; let far = x0;
+    for (let i = 0; i < 250 && T[1].alive; i++) { g.tick(100); far = Math.max(far, T[1].x); }
+    check("압도당한 전열은 뒤로 밀린다", far > x0, `${x0} → ${far}`);
+  }
+  {
+    // 비탈: 같은 한 칸이라도 높이차만큼 더 걸리고, 오르막이 내리막보다 힘들다.
+    const m = { width: 3, height: 1, tiles: ["plain", "plain", "plain"], elev: new Float32Array([0, 1, 1]) };
+    const up = phys.stepEffort(m, 0, 0, 1, 0, 1), flat = phys.stepEffort(m, 1, 0, 2, 0, 1), down = phys.stepEffort(m, 1, 0, 0, 0, 1);
+    check("오르막 한 칸은 빗면 길이보다 더 걸린다", up > flat * Math.SQRT2, `${up.toFixed(2)} / ${flat.toFixed(2)}`);
+    check("내리막도 평지보다 길다 (높이도 거리)", down > flat && down < up, down.toFixed(2));
+  }
+}
+
+// --- 병사 군집 (클라이언트) --------------------------------------------------------
+console.log("\n[병사 군집]");
+{
+  const C = require("../public/js/crowd.js");
+  const mk = (n, side, x0, w) => { const g = { n, x: new Float32Array(n), z: new Float32Array(n), y: new Float32Array(n), side, rad: 0.026, mass: 1, move: 0.05 }; for (let i = 0; i < n; i++) { g.x[i] = x0 + ((i * 0.618) % 1) * w; g.z[i] = ((i * 0.7548) % 1) * w; } g.px = g.x.slice(); g.pz = g.z.slice(); return g; };
+  const over = (gs) => { let c = 0; const P = []; for (const g of gs) for (let i = 0; i < g.n; i++) P.push([g.x[i], g.z[i]]); for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) if (Math.hypot(P[i][0] - P[j][0], P[i][1] - P[j][1]) < 0.035) c++; return c; };
+  const a = mk(500, 0, 0, 1), b = mk(500, 1, 0.8, 1), gs = [a, b], before = over(gs);
+  let most = 0;
+  for (let k = 0; k < 150; k++) { for (const g of gs) { g.px.set(g.x); g.pz.set(g.z); } C.solve(gs, null); for (const g of gs) for (let i = 0; i < g.n; i++) most = Math.max(most, Math.hypot(g.x[i] - g.px[i], g.z[i] - g.pz[i])); }
+  check("겹쳐 있던 병사들이 풀린다", before > 100 && over(gs) < before * 0.05, `${before} → ${over(gs)}`);
+  check("한 프레임에 한 걸음보다 멀리 튀지 않는다", most <= 0.0501, most.toFixed(4));
+  const c = mk(300, 0, 0, 0.6); for (let k = 0; k < 100; k++) { c.px.set(c.x); c.pz.set(c.z); C.solve([c], (x) => x > 0.62); }
+  check("벼랑 안으로 밀려 들어가지 않는다", c.x.every((x) => x <= 0.62));
+  const F = C.makeField(); C.buildField(F, [{ n: 500, x: b.x, z: b.z }], [-5, -5, 5, 5]); const s = C.sample(F, -2, 0.5);
+  check("거리장이 적 쪽을 가리킨다", s.x > 0.8 && s.d > 1 && s.d < 4, JSON.stringify(s));
 }
 
 console.log("\n=== 결과: " + pass + " pass / " + fail + " fail ===");

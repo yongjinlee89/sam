@@ -5,12 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#1a1410" />
 <title>삼국 황제 시뮬레이션</title>
-<link rel="stylesheet" href="/css/style.css?v=20270103" />
+<link rel="stylesheet" href="/css/style.css?v=20270105" />
 </head>
 <body>
 
 <div id="orientationHint"><span class="icon">📱</span>가로 모드를 추천합니다</div>
 
+<button id="btnSoundLobby" class="ghost" title="소리 조절">🔊</button>
+<div id="audioPanel" class="hidden">
+  <div class="snd-row"><label for="sndMusic">음악</label><input type="range" id="sndMusic" min="0" max="100" /></div>
+  <div class="snd-row"><label for="sndSfx">효과음</label><input type="range" id="sndSfx" min="0" max="100" /></div>
+  <div class="snd-row"><button id="sndMute" class="ghost">소리 끄기</button><button id="sndClose" class="ghost">닫기</button></div>
+</div>
 <div id="lobby" class="screen">
   <div class="panel">
     <h1>삼국 시뮬레이션 <span style="font-size:13px; color:#d9a83a; vertical-align:middle">대륙확장판 v2</span></h1>
@@ -92,6 +98,7 @@
       <button id="btnEmpire" class="ghost">황제</button>
       <button id="btnDiplo" class="ghost">외교<span id="diploBadge" class="badge hidden">0</span></button>
       <button id="btnVoice" class="ghost" title="음성 채팅">🎙</button>
+      <button id="btnSound" class="ghost" title="소리 조절">🔊</button>
       <button class="speed" data-speed="0">⏸</button>
       <button class="speed" data-speed="10">1x</button>
       <button class="speed" data-speed="20">2x</button>
@@ -129,7 +136,6 @@
         <div class="ord-row">
           <button data-valor="charge" title="14초간 피해 +35%, 행군 +40%. 받는 피해 +12%, 피로 +12">🐎 돌격 <kbd>Z</kbd></button>
           <button data-valor="rally" title="8칸 안 모든 아군 사기 상승, 피로 회복 (전군 공용)">🥁 고무 <kbd>X</kbd></button>
-          <button data-valor="duel" title="5칸 안 적장에게 도전. 이기면 적 사기 -18, 지면 되돌아온다">⚔ 일기토 <kbd>C</kbd></button>
         </div>
       </div>
       <div class="group-label" style="margin-top:8px">진형 <span id="formState" class="muted small"></span></div>
@@ -352,15 +358,17 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/js/client.js?v=20270103"></script>
+<script src="/js/client.js?v=20270105"></script>
 <script src="/vendor/three.min.js"></script>
-<script src="/js/renderer.js?v=20270103"></script>
-<script src="/js/models3d.js?v=20270103"></script>
-<script src="/js/fx3d.js?v=20270103"></script>
-<script src="/js/terrain-height.js?v=20270103"></script>
-<script src="/js/renderer3d.js?v=20270103"></script>
-<script src="/js/input.js?v=20270103"></script>
-<script src="/js/voice.js?v=20270103"></script>
-<script src="/js/ui.js?v=20270103"></script>
+<script src="/js/renderer.js?v=20270105"></script>
+<script src="/js/models3d.js?v=20270105"></script>
+<script src="/js/fx3d.js?v=20270105"></script>
+<script src="/js/terrain-height.js?v=20270105"></script>
+<script src="/js/crowd.js?v=20270105"></script>
+<script src="/js/renderer3d.js?v=20270105"></script>
+<script src="/js/input.js?v=20270105"></script>
+<script src="/js/voice.js?v=20270105"></script>
+<script src="/js/ui.js?v=20270105"></script>
+<script src="/js/audio.js?v=20270105"></script>
 </body>
 </html>

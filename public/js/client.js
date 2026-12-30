@@ -276,8 +276,7 @@ state.socket.on("game:state", (msg) => {
   if (view.report) {
     const r = view.report, el = document.getElementById("winReport");
     const rows = [["회전 기간", r.days + "일"], ["벤 적", r.kills.toLocaleString() + "명"], ["잃은 병사", r.losses.toLocaleString() + "명"],
-      ["화살로 쓰러뜨린 적", r.arrows.toLocaleString() + "명"], ["무너뜨린 부대", r.routs], ["급습 성공", r.raids + r.gorge],
-      ["일기토 승리", r.duels], ["벤 적장", r.slain]];
+      ["화살로 쓰러뜨린 적", r.arrows.toLocaleString() + "명"], ["무너뜨린 부대", r.routs], ["급습 성공", r.raids + r.gorge]];
     el.innerHTML = rows.map(([k, x]) => `<span>${k}</span><b>${x}</b>`).join("");
     el.classList.remove("hidden");
   } else document.getElementById("winReport").classList.add("hidden");
@@ -297,15 +296,14 @@ state.socket.on("game:state", (msg) => {
   window.SAM.updateUI && window.SAM.updateUI();
 });
 
-// 연출이 딸린 전령(일기토·북소리)을 한 번씩만 재생한다.
+// 연출이 딸린 전령(북소리)을 한 번씩만 재생한다.
 function handleFxEvents(view) {
   const evs = view.events || [];
   const last = evs.reduce((m, e) => Math.max(m, e.seq || 0), 0);
   if (state._fxGame !== state.roomId || state._fxSeq == null || last < state._fxSeq) { state._fxGame = state.roomId; state._fxSeq = last; return; }
   for (const e of evs) {
     if ((e.seq || 0) <= state._fxSeq || !e.fx) continue;
-    if (e.fx.kind === "duel") (state.duelQueue = state.duelQueue || []).push(Object.assign({}, e.fx, { text: state.josa(e.text) }));
-    else if (e.fx.kind === "rally") state.rallyFx = Object.assign({ t0: performance.now() }, e.fx);
+    if (e.fx.kind === "rally") state.rallyFx = Object.assign({ t0: performance.now() }, e.fx);
   }
   state._fxSeq = last;
 }

@@ -355,3 +355,14 @@ button.ghost:hover { background: #1f1812; }
 #winReport { display: grid; grid-template-columns: auto auto; gap: 5px 22px; margin: 6px 0 16px; font-size: 14px; color: #d9c79e; }
 #winReport.hidden { display: none; }
 #winReport b { color: #f3d58c; text-align: right; }
+
+/* 소리 조절 */
+#btnSoundLobby { position: fixed; top: 12px; right: 12px; z-index: 60; width: 44px; height: 44px; padding: 0; flex: none; }
+body.in-game #btnSoundLobby { display: none; }
+#audioPanel { position: fixed; top: 64px; right: 12px; z-index: 70; width: 250px; padding: 12px 14px; background: rgba(20, 14, 10, 0.96); border: 1px solid #3a2a1c; border-radius: 8px; }
+#audioPanel.hidden { display: none; }
+#audioPanel .snd-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+#audioPanel label { width: 52px; margin: 0; }
+#audioPanel input[type=range] { flex: 1; min-width: 0; accent-color: #e9c779; }
+#audioPanel button { flex: 1; }
+#hud-top button { white-space: nowrap; }

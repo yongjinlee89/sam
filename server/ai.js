@@ -49,7 +49,7 @@ function runBotAI(game, playerId) {
     if (game.simTime - mem.lastDecide >= Math.max(1.5, 4 * t.decideMul)) {
       mem.lastDecide = game.simTime;
       battleBotTurn(game, playerId, mem, t);
-      require("./valor").botTurn(game, playerId, require("./empire").releaseGeneral);
+      require("./valor").botTurn(game, playerId);
     }
     stratMod.botStratagemTurn(game, playerId);
     return;
@@ -412,7 +412,9 @@ function battleBotTurn(game, playerId, mem, tt) {
   const fit = [];
   for (const a of mine) {
     if (a.battleRole === "guard") { fit.push(a); continue; }
-    const worn = a.morale < 24 || a.supplyDays < 0.5;
+    // 서른 날이 넘으면 양쪽 다 지쳤다 — 더 쉬어 봐야 굶을 뿐이니 남은 힘으로 결판을 낸다.
+    const worn = game.day < 30 && (a.morale < 24 || a.supplyDays < 0.5);
+    if (game.day >= 30) mem.rest[a.id] = false;
     if (worn) mem.rest[a.id] = true;
     else if (mem.rest[a.id] && a.morale >= 55 && a.supplyDays >= 4) mem.rest[a.id] = false;
     if (!mem.rest[a.id]) { if (a.state !== "retreat") fit.push(a); continue; }

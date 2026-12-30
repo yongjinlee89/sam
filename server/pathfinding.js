@@ -1,6 +1,7 @@
 "use strict";
 
 const { tileAt } = require("./map");
+const { stepEffort } = require("./physics");
 
 // A* pathfinding on grid with 8-direction movement.
 // Returns array of {x,y} from start (excluded) to goal (included), or null if no path.
@@ -99,13 +100,16 @@ function findPath(map, start, goal, opts = {}) {
   // more than ~80x its straight-line length is almost certainly unreachable; bailing
   // here costs ms instead of seconds.
   const h0 = heuristic(start.x, start.y, goal.x, goal.y);
-  const maxIter = Math.min(N, Math.max(2000, Math.floor(h0 * 80)));
+  // 전장(높이 있는 작은 지도)은 끝까지 찾는다 — 비탈 때문에 어림값이 크게 빗나가서,
+  // 한도를 두면 닿을 수 있는 곳인데도 이동 명령이 조용히 무시된다.
+  const maxIter = map.elev ? N : Math.min(N, Math.max(2000, Math.floor(h0 * 80)));
   let iter = 0;
 
   while (heap.length > 0) {
-    if (iter++ >= maxIter) return null;
+    if (!map.elev && iter++ >= maxIter) return null;
     const cur = heapPop();
     if (isClosed(cur.key)) continue; // stale heap entry
+    if (map.elev && iter++ >= maxIter) return null;
     closedStamp[cur.key] = gen;
 
     if (cur.key === goalKey) {
@@ -134,8 +138,7 @@ function findPath(map, start, goal, opts = {}) {
       if (!t) continue;
       let stepCost = t.moveCost * ((dx !== 0 && dy !== 0) ? 1.41421 : 1.0);
       if (map.elev) {              // 비탈길은 평면보다 길다 — 오르내린 높이까지 거리로 친다
-        const dh = map.elev[nKey] - map.elev[cur.key];
-        stepCost = t.moveCost * Math.sqrt((dx !== 0 && dy !== 0 ? 2 : 1) + dh * dh);
+        stepCost = stepEffort(map, cx, cy, nx, ny, t.moveCost);
       }
       if (!isFinite(stepCost)) continue;
       // Danger-aware routing (2026-05): opts.avoid = [{x, y, r, cost}] zones.

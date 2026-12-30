@@ -1876,8 +1876,6 @@ function draw() {
   drawVignette();
   drawSeal();
 
-  drawDuel();
-
   // 계절 전환 배너 — 중앙 대형 오버레이, 마지막 1초간 페이드아웃.
   if (state.seasonBanner) {
     const remain = state.seasonBanner.until - Date.now();
@@ -1952,46 +1950,6 @@ function draw() {
 function formatStrength(n) {
   if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
   return String(n);
-}
-// 일기토 연출: 두 장수가 마주 달려와 부딪치고, 승자가 남는다.
-function drawDuel() {
-  const now = performance.now();
-  if (!state.duelNow) {
-    if (!state.duelQueue || !state.duelQueue.length) return;
-    state.duelNow = state.duelQueue.shift(); state.duelNow.t0 = now;
-    if (state.duelQueue.length > 2) state.duelQueue.length = 2;
-  }
-  const d = state.duelNow, t = (now - d.t0) / 1000, END = d.refuse ? 3 : 4.4;
-  if (t > END) { state.duelNow = null; return; }
-  const col = (id) => { const f = (state.factions || []).find((q) => q.id === id); return (f && f.color) || "#b08a50"; };
-  const a = Math.min(1, t * 4, (END - t) * 2), cx = window.innerWidth / 2, cy = Math.max(150, window.innerHeight * 0.18);
-  const hw = Math.min(330, window.innerWidth * 0.46), clash = 1.5, k = Math.min(1, t / clash), ease = k * k;
-  const shake = t > clash && t < clash + 0.35 ? Math.sin(t * 90) * 7 * (1 - (t - clash) / 0.35) : 0;
-  ctx.save(); ctx.globalAlpha = a; ctx.translate(cx + shake, cy);
-  const g = ctx.createLinearGradient(-hw, 0, hw, 0);
-  g.addColorStop(0, "rgba(12,7,4,0)"); g.addColorStop(0.18, "rgba(12,7,4,.88)"); g.addColorStop(0.82, "rgba(12,7,4,.88)"); g.addColorStop(1, "rgba(12,7,4,0)");
-  ctx.fillStyle = g; ctx.fillRect(-hw, -62, hw * 2, 124);
-  ctx.strokeStyle = "rgba(233,199,121,.8)"; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(-hw * 0.8, -62); ctx.lineTo(hw * 0.8, -62); ctx.moveTo(-hw * 0.8, 62); ctx.lineTo(hw * 0.8, 62); ctx.stroke();
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  const over = t > clash + 0.45;
-  for (const [nm, war, own, s] of [[d.a, d.wa, d.ao, -1], [d.b, d.wb, d.bo, 1]]) {
-    const lost = over && d.win && d.win !== nm, back = d.refuse && s > 0 ? Math.max(0, t - 0.8) * 90 : 0;
-    const x = s * (hw * 0.62 - (hw * 0.62 - 92) * ease) + s * (lost ? Math.min(40, (t - clash - 0.45) * 60) : 0) + s * back;
-    ctx.globalAlpha = a * (lost ? 0.38 : 1) * Math.max(0, 1 - back / 160);
-    ctx.fillStyle = col(own); ctx.beginPath(); ctx.arc(x, -8, 34, 0, 7); ctx.fill();
-    ctx.strokeStyle = "#e9c779"; ctx.lineWidth = 3; ctx.stroke();
-    ctx.fillStyle = "#fff6e0"; ctx.font = "900 34px 'Noto Serif KR','Batang',serif"; ctx.fillText(String(nm).charAt(0), x, -6);
-    ctx.font = "bold 14px sans-serif"; ctx.fillText(`${nm} · 무 ${war}`, x, 42);
-  }
-  ctx.globalAlpha = a;
-  if (t > clash && t < clash + 0.3 && !d.refuse) {
-    ctx.fillStyle = `rgba(255,240,200,${1 - (t - clash) / 0.3})`; ctx.beginPath(); ctx.arc(0, -8, 30 + (t - clash) * 420, 0, 7); ctx.fill();
-  }
-  ctx.fillStyle = "#ffe08a"; ctx.font = "900 26px 'Noto Serif KR','Batang',serif";
-  if (over || (d.refuse && t > 0.9)) { ctx.shadowColor = "#000"; ctx.shadowBlur = 8; ctx.fillText(d.text, 0, 88); ctx.shadowBlur = 0; }
-  else ctx.fillText("⚔", 0, -8);
-  ctx.restore();
 }
 function stateLabel(s) {
   return ({

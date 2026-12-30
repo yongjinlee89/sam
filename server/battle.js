@@ -9,7 +9,7 @@
 // 은신 판정). 규칙 분기는 game.js 가 game.battle 플래그로 한다.
 
 const { TERRAIN } = require("./map");
-const { tileElevations } = require("../public/js/terrain-height");
+const { tileElevations, tileSteepness } = require("../public/js/terrain-height");
 
 function rngFromSeed(seed) {
   let s = seed >>> 0;
@@ -189,6 +189,7 @@ function generateBattlefield(width, height, seed) {
   for (const s of [campA, campB, ...villages]) set(s.x, s.y, "city");
 
   const map = { width, height, tiles };
+  map.steep = tileSteepness(map);
   map.elev = tileElevations(map);      // 타일별 높이 — 행군·교전·사격 거리에 쓴다
   return { map, sites: { camps: [campA, campB], villages } };
 }

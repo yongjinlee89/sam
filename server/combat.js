@@ -3,6 +3,7 @@
 const { tileAt } = require("./map");
 const formationMod = require("./formation");
 const { isGorge } = require("./battle");
+const physics = require("./physics");
 
 // Realistic-ish combat simulation:
 // - Two armies in adjacent tiles engage, exchanging casualties per tick.
@@ -200,8 +201,16 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   // 협곡: 전열이 좁아 양측 모두 일부만 싸운다. 대군의 우위(포위 가담분)도 사라진다.
   const gorge = !!(game && game.battle && isGorge(map, def.x, def.y));
   const baseFront = Math.max(40, Math.min(rA, rB) * 700) * (gorge ? 0.65 : 1);
-  const defEng = Math.min(def.strength, baseFront);
-  const attEng = Math.min(att.strength, Math.max(baseFront, Math.min(rA * 700, baseFront * (gorge ? 1 : 2))));
+  let defEng = Math.min(def.strength, baseFront);
+  let attEng = Math.min(att.strength, Math.max(baseFront, Math.min(rA * 700, baseFront * (gorge ? 1 : 2))));
+  // 전장: 어림한 폭 대신 실제로 맞닿은 길이가 교전 인원을 정한다 (physics.js).
+  const touch = opts && opts.contact;
+  if (touch) {
+    const eng = physics.engaged(touch.L, Math.max(att._touch || 0, def._touch || 0)), share = (u) => u.strength * touch.L / Math.max(touch.L, u._touch || 0);
+    const depth = Math.pow(share(att) / Math.max(1, share(def)), 0.3);   // 이 전선 뒤에 선 병력이 두터우면 교대가 빠르다
+    attEng = Math.min(att.strength, eng * Math.max(0.75, Math.min(1.45, depth)));
+    defEng = Math.min(def.strength, eng * Math.max(0.75, Math.min(1.45, 1 / depth)));
+  }
 
   const attPerMan = attBase / Math.max(1, att.strength);
   const defPerMan = defBase / Math.max(1, def.strength);
@@ -225,7 +234,15 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   // Flanking / encirclement: each additional distinct army pressing the
   // defender adds +12% to their casualties (cap +36% at 4 armies). Models
   // divided frontage, threatened flanks, and morale strain of being surrounded.
-  if (o.flankers > 1) {
+  if (touch) {
+    // 포위도: 감싸인 쪽은 더 죽고, 조여들면 칼을 휘두를 틈이 없다.
+    const ca = physics.crush(att), cd = physics.crush(def);
+    defLoss *= cd.take * ca.deal; attLoss *= ca.take * cd.deal;
+    if (physics.pinned(game, def)) { defLoss *= 1.25; def.morale = Math.max(0, def.morale - 0.06 * dtSec); }
+    if (physics.pinned(game, att)) { attLoss *= 1.25; att.morale = Math.max(0, att.morale - 0.06 * dtSec); }
+    if (def._cover > 0.45) def.morale = Math.max(0, def.morale - 0.12 * (def._cover - 0.45) * dtSec);
+    if (att._cover > 0.45) att.morale = Math.max(0, att.morale - 0.12 * (att._cover - 0.45) * dtSec);
+  } else if (o.flankers > 1) {
     const flankMul = 1 + Math.min(0.36, (o.flankers - 1) * 0.12);
     defLoss *= flankMul;
     // Being surrounded also drains morale faster (resolve below applies it).
@@ -235,7 +252,18 @@ function resolveBattle(map, att, def, dtSec, defenderCity, game, opts) {
   // Charge phase: the first ~8 sim-seconds of a fresh engagement. Cavalry hits
   // hardest on the charge (lance impact), infantry gets a modest first-clash
   // edge. After the charge window, melee settles into the grind rates.
-  if (o.attackerEngageAge != null && o.attackerEngageAge < 8) {
+  if (touch) {
+    // 충격: 맞부딪친 순간의 속도에 비례한다. 창을 세운 방진은 기병의 충격을 되돌려준다.
+    const age = game.simTime - touch.t0;
+    if (age < 7) {
+      const hit = (u, v, fm) => {
+        const p = touch.imp[u.id] || 0, brace = u.type === "cavalry" && (v.formation === "bangwon" || v.state === "fortified") && v.type === "infantry";
+        return [1 + p * (u.type === "cavalry" ? 0.55 : 0.18) * fm * (brace ? 0.3 : 1), brace ? 1 + 0.55 * p : 1];
+      };
+      const [a1, a2] = hit(att, def, form.chargeMul), [d1, d2] = hit(def, att, 1);
+      defLoss *= a1 * d2; attLoss *= d1 * a2;
+    }
+  } else if (o.attackerEngageAge != null && o.attackerEngageAge < 8) {
     defLoss *= (att.type === "cavalry" ? 1.35 : 1.10) * form.chargeMul;
   }
 

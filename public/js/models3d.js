@@ -332,7 +332,7 @@ function cavalryLow() {
 const uTime = { value: 0 };
 const VERT_DECL = `
 attribute vec3 aCol; attribute vec4 aMat; attribute vec2 aPiv;
-uniform float uTime, uMarch, uFight, uPhase, uShoot, uExt, uCav, uH, uFold; uniform vec2 uFoe; uniform vec3 uTint;
+uniform float uTime, uMarch, uFight, uPhase, uShoot, uDraw, uCav, uH; uniform vec2 uFoe; uniform vec3 uTint;
 varying vec3 vCol; varying float vMetal;
 float sHash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 `;
@@ -353,7 +353,7 @@ float ft = uTime * (3.2 + iH * 2.0) + iH * 6.283;
 // 앞줄(적 쪽)은 창을 내지르고, 뒷줄은 창을 세운 채 밀며 기다린다.
 float front = 1.0;
 #ifdef USE_INSTANCING
-  front = smoothstep(-0.25, 0.75, dot(instanceMatrix[3].xz, uFoe) / uExt + uFold);
+  front = clamp(instanceMatrix[0].w * 1e6, 0.0, 1.0);      // 이 병사가 적과 맞닿은 정도 (군집 물리가 정한다)
 #endif
 float act = uFight * front;
 // 두 가지 공격: 찌르기 / 치켜들었다 내려치기. 사이사이 막고 휘청인다.
@@ -362,7 +362,7 @@ float chop = step(0.55, fract(iH * 5.7)) * (1.0 - uCav), cyc = fract(ft / 6.2832
 float wind = smoothstep(0.02, 0.42, cyc) * (1.0 - smoothstep(0.46, 0.56, cyc)) * chop * act;
 float reel = pow(max(0.0, sin(uTime * 0.9 + iH * 57.0)), 10.0) * act;
 // 활: 1.7초 주기로 당겼다(0→1) 놓는다. 대열이 거의 함께 쏜다.
-float dr = fract(uTime / 1.7 + iH * 0.16);
+float dr = fract(uDraw + iH * 0.16);
 float drawn = smoothstep(0.1, 0.62, dr) * (1.0 - smoothstep(0.70, 0.74, dr)) * uShoot;
 float ja = 0.0;
 if (jn > 0.5 && jn < 1.5) ja = sin(ph) * 0.55 * mch - 0.22 * uFight;
@@ -404,12 +404,17 @@ function patchSoldier(shader, u, depth) {
         : iH < 0.75 ? vec3(0.24, 0.13, 0.06) : iH < 0.9 ? vec3(0.018, 0.016, 0.015) : vec3(0.42, 0.40, 0.37);
       vec3 bc = mix(aCol, aCol * coat, aMat.z);
       vCol = mix(bc, bc * uTint, aMat.x) * (0.82 + 0.36 * fract(iH * 7.13));
-      vMetal = aMat.y;`));
+      vMetal = aMat.y;
+      #ifdef USE_INSTANCING
+      { // 멀리서는 앞모습(갑옷)에도 세력색이 배어 어느 편인지 한눈에 보인다
+        float farK = smoothstep(5.0, 13.0, distance(cameraPosition, (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz));
+        vCol = mix(vCol, uTint * (0.5 + 0.9 * dot(bc, vec3(0.3, 0.55, 0.15))), farK * 0.65 * (1.0 - aMat.x)); vMetal *= 1.0 - farK * 0.8; }
+      #endif`));
 }
 function soldierMaterial(colorHex) {
   const tint = new THREE.Color(colorHex);
   const u = { uTint: { value: tint }, uMarch: { value: 0 }, uFight: { value: 0 }, uPhase: { value: 0 },
-    uShoot: { value: 0 }, uExt: { value: 1 }, uCav: { value: 0 }, uH: { value: 1 }, uFold: { value: 0 }, uFoe: { value: new THREE.Vector2(1, 0) } };
+    uShoot: { value: 0 }, uDraw: { value: 0 }, uCav: { value: 0 }, uH: { value: 1 }, uFoe: { value: new THREE.Vector2(1, 0) } };
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
   m.onBeforeCompile = (sh) => {
     patchSoldier(sh, u, false);

@@ -11,6 +11,7 @@ const diploMod = require("./diplomacy");
 const stratMod = require("./stratagem");
 const formMod = require("./formation");
 const battleMod = require("./battle");
+const physics = require("./physics");
 const rangedMod = require("./ranged");
 const valorMod = require("./valor");
 
@@ -389,6 +390,7 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
 
     policyMod.processArmyPolicies(game);
     stepArmies(game, dt);
+    if (game.battle) physics.trackSpeed(game, dt);
     stepSupply(game);
     stepCombat(game, dt);
     rangedMod.stepRanged(game, dt, { applyDamage: applyArmyDamage, pushEvent, stepFacing: formMod.stepFacing });
@@ -598,7 +600,7 @@ function stepArmies(game, dt) {
 
     if (a.state === "march" || a.state === "attack" || a.state === "retreat") {
       if (!a.path || a.path.length === 0) {
-        if (a.state === "march") a.state = "defend";
+        if (a.state === "march" || (game.battle && a.state === "retreat")) a.state = "defend";
         continue;
       }
       navCheck(a);
@@ -656,7 +658,7 @@ function stepArmies(game, dt) {
         const formMove = formMod.moveMulOf(a, game.simTime);
         const tilePerDay = 30 * seasonMove * weatherMove * formMove / (t.moveCost * sizePenalty * cavBonus * stateMod * fatigueDrag * supplyDrag * genMarch);
         // 전장에서는 한 걸음의 실제 길이(대각선·오르내린 높이)만큼 시간이 걸린다.
-        const stepLen = map.elev ? withHeight(game, a, next, Math.hypot(next.x - a.x, next.y - a.y)) : 1;
+        const stepLen = map.elev ? physics.stepEffort(map, a.x, a.y, next.x, next.y, t.moveCost) / t.moveCost : 1;
         const tileSec = SEC_PER_DAY * stepLen / Math.max(0.001, tilePerDay);
 
         const need = (1 - a.moveProgress) * tileSec;
@@ -732,6 +734,12 @@ function buildArmyGrid(armies, w) {
 // 사기 붕괴 → 패주, 병력 0 → 전멸. 백병전과 사격이 같은 규칙을 쓴다.
 function collapseCheck(game, u) {
   // Don't rout while still actively engaged unless very low. Threshold 12.
+  const refuge = game.battle && game.cityAt(u.x, u.y);
+  if (refuge && refuge.ownerId === u.ownerId && u.strength > 0 && u.morale < 12) {
+    // 더 물러설 곳이 없는 거점 위에서는 달아나지 않고 끝까지 버틴다.
+    u.morale = 12; u.path = [];
+    if (u.state === "retreat" || u.state === "march" || u.state === "attack") u.state = "defend";
+  }
   if (u.morale < 12 && u.state !== "retreat") {
     u.state = "retreat";
     valorMod.onRout(game, u);
@@ -762,7 +770,13 @@ function withHeight(game, a, b, plan) {
   return Math.sqrt(plan * plan + dh * dh);
 }
 
+const pushHooks = {
+  pushEvent: (...q) => pushEvent(...q),
+  repath: null,
+};
 function stepCombat(game, dt) {
+  pushHooks.charging = (a) => valorMod.isCharging(game, a);
+  pushHooks.repath = (a) => { const p = findPath(game.map, { x: a.x, y: a.y }, a.path[a.path.length - 1]); if (p) a.path = p; };
   game._combatTick = ((game._combatTick || 0) + 1) | 0;
   const armies = game.armies.filter((a) => a.alive);
   const grid = buildArmyGrid(armies, game.map.width);
@@ -806,7 +820,10 @@ function stepCombat(game, dt) {
     }
   }
 
+  const contacts = game.battle ? physics.stepContacts(game, armies, pairs, dt) : null;
+  let pairNo = -1;
   for (const [i, j] of pairs) {
+    pairNo++;
     {
       const A = armies[i], B = armies[j];
       if (!A.alive || !B.alive) continue;
@@ -850,6 +867,7 @@ function stepCombat(game, dt) {
       const result = resolveBattle(game.map, attacker, defender, dt, defCity, game, {
         flankers,
         attackerEngageAge: game.simTime - attacker._engageStartT,
+        contact: contacts && contacts[pairNo],
       });
       defender.fortLevel = fortBackup;
 
@@ -913,6 +931,13 @@ function stepCombat(game, dt) {
 
       for (const u of [attacker, defender]) {
         collapseCheck(game, u);
+      }
+      if (contacts) {
+        physics.stepPush(game, A, B, contacts[pairNo], dt, pushHooks);
+        for (const u of [A, B]) if (u._cover > 0.62 && !(game.simTime - (u._surroundT || -99) < 40)) {
+          u._surroundT = game.simTime;
+          pushEvent(game, u.ownerId, `${u.name} 포위당했다! 빠져나갈 틈이 없다`);
+        }
       }
     }
   }
@@ -983,7 +1008,8 @@ function stepSupply(game) {
 function stepDailyTick(game) {
   for (const a of game.armies) {
     if (!a.alive) continue;
-    const onHomeNode = game.supplyNodes.find((n) => n.ownerId === a.ownerId && n.x === a.x && n.y === a.y);
+    const onHomeNode = game.supplyNodes.find((n) => n.ownerId === a.ownerId
+      && (game.battle ? Math.max(Math.abs(n.x - a.x), Math.abs(n.y - a.y)) <= 2 : n.x === a.x && n.y === a.y));      // 전장: 진영 둘레에서 쉬면 된다
     if (!onHomeNode) {
       // Marching/fighting armies eat through their pack rations faster than parked ones.
       // Winter campaigns burn supplies 30% faster (heating, spoilage, foraging fails).
@@ -1004,8 +1030,9 @@ function stepDailyTick(game) {
 
     if (a.supplyDays < 0) {
       a.morale = Math.max(0, a.morale - 3);  // was -6
-      a.strength = Math.max(0, a.strength - Math.round(a.strength * 0.01));
-      if (a.strength <= 0) {
+      a.strength = Math.max(0, a.strength - Math.ceil(a.strength * (game.battle && a.supplyDays < -4 ? 0.12 : 0.01) - 0.5));     // 전장에서 오래 굶으면 흩어진다
+      if (a.strength <= (game.battle ? 30 : 0)) {
+        a.strength = 0;
         a.alive = false;
         empireMod.releaseGeneral(game, a, false); // starved out, general escapes
         pushEvent(game, a.ownerId, `${a.name} 굶어 와해`);
@@ -1107,7 +1134,7 @@ function applyOrder(game, playerId, order) {
     case "stance": return orderStance(game, playerId, order);
     case "formation": return orderFormation(game, playerId, order);
     // 계략
-    case "valor": return valorMod.applyValor(game, playerId, order, empireMod.releaseGeneral);
+    case "valor": return valorMod.applyValor(game, playerId, order);
     case "stratagem": return stratMod.applyStratagem(game, playerId, order);
     // 외교
     case "diplo:propose": return diploMod.propose(game, playerId, order.toId, order);
@@ -1659,9 +1686,10 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       trail: a.trail ? a.trail.slice(0, 14) : [],
       moveProgress: +a.moveProgress.toFixed(2),
       inCombat,
-      shot: rangedMod.firing(game, a),
+      shot: rangedMod.firing(game, a), vol: a._volN,
+      touch: game.battle && inCombat ? [Math.round((a._touch || 0) * 2) / 2, Math.round((a._cover || 0) * 20) * 5, physics.pinned(game, a) ? 1 : 0] : null,
       charging: valorMod.isCharging(game, a),
-      chargeAt: a._chargeAt || 0, duelAt: a._duelAt || 0,
+      chargeAt: a._chargeAt || 0,
       ammo: rangedMod.isRanged(a) ? Math.round(a.ammo == null ? 100 : a.ammo) : undefined,
       range: rangedMod.isRanged(a) ? rangedMod.rangeOf(game, a) : undefined,
       general: a.generalName || null,
@@ -1695,7 +1723,7 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
     moveProgress: +a.moveProgress.toFixed(2),
     inCombat,
     charging: valorMod.isCharging(game, a),
-    shot: rangedMod.firing(game, a),
+    shot: rangedMod.firing(game, a), vol: a._volN,
     general: a.generalName || null,
   };
 }

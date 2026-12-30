@@ -197,6 +197,7 @@ function updateUI() {
       ${stat("피로", Math.round(a.fatigue), a.fatigue / 100, "#9c7a4a", true)}
       ${stat("훈련", Math.round(a.training), a.training / 100, "#6b9c5a")}
       <div class="stat"><span class="lbl">군량</span><span class="val">${supplyMsg}</span></div>
+      ${a.touch ? `<div class="stat" title="적과 맞닿은 폭이 넓을수록 양쪽 피해가 빠르게 커집니다. 둘러싸이면 불리합니다."><span class="lbl">접촉</span><span class="val">폭 ${a.touch[0]}${a.touch[1] >= 35 ? ` · <span style="color:${a.touch[1] >= 60 ? "#ff8866" : "#ffaa00"}">${a.touch[1] >= 60 ? "포위" : "측면"} ${a.touch[1]}%</span>` : ""}${a.touch[2] ? ' · <span style="color:#ff8866">짓눌림</span>' : ""}</span></div>` : ""}
       ${a.ammo != null ? stat("화살", a.ammo + "%", a.ammo / 100, "#c9a24a") : ""}
       ${formLine}
       ${a.state === "build" ? `<div class="stat"><span class="lbl">축성</span><span class="val">${Math.round(a.fortBuildProgress * 100)}%</span></div>` : ""}
@@ -505,7 +506,7 @@ document.querySelectorAll("#orders button[data-order]").forEach((b) => {
   };
 });
 
-// 전술 명령: 돌격(묶음 전체) · 고무(전군 공용) · 일기토(대표 부대)
+// 전술 명령: 돌격(묶음 전체) · 고무(전군 공용)
 function valorSubjects(v) { const ids = new Set(commandIds()); return v.armies.filter((a) => ids.has(a.id) && a.ownerId === v.you); }
 function updateValor(v) {
   const row = $("valorRow"); if (!row) return;
@@ -513,29 +514,27 @@ function updateValor(v) {
   if (v.mode !== "battle") return;
   const subj = valorSubjects(v), now = v.simTime, k = v.speed || 2;
   const left = { charge: subj.length ? Math.min(...subj.map((a) => (a.chargeAt || 0) - now)) : 0,
-    rally: ((v.forces && v.forces.rallyAt) || 0) - now, duel: subj.length ? Math.min(...subj.map((a) => (a.duelAt || 0) - now)) : 0 };
-  const name = { charge: ["🐎 돌격", "Z"], rally: ["🥁 고무", "X"], duel: ["⚔ 일기토", "C"] };
+    rally: ((v.forces && v.forces.rallyAt) || 0) - now };
+  const name = { charge: ["🐎 돌격", "Z"], rally: ["🥁 고무", "X"] };
   for (const b of row.querySelectorAll("button")) {
     const key = b.dataset.valor, s = Math.ceil(left[key] / k);
     const label = name[key][0] + (left[key] > 0 ? ` ${s}초` : ` <kbd>${name[key][1]}</kbd>`);
     if (b.dataset.l !== label) { b.dataset.l = label; b.innerHTML = label; }
-    b.classList.toggle("disabled", left[key] > 0 || (key === "duel" && !subj.some((a) => a.general)));
+    b.classList.toggle("disabled", left[key] > 0);
   }
 }
 function issueValor(kind) {
   const v = state.gameView; if (!v || v.mode !== "battle") return;
   const subj = valorSubjects(v); if (!subj.length) return;
   if (kind === "charge") { for (const a of subj) if (subj.length === 1 || (a.chargeAt || 0) <= v.simTime) state.sendOrder({ type: "valor", kind, armyId: a.id }); return; }
-  // 고무는 통솔, 일기토는 무력이 가장 높은 장수가 나선다.
-  const stat = kind === "duel" ? "war" : "lead";
-  const pool = kind === "duel" ? subj.filter((a) => subj.length === 1 || (a.duelAt || 0) <= v.simTime) : subj;
-  const a = pool.sort((p, q) => ((q.gen && q.gen[stat]) || 0) - ((p.gen && p.gen[stat]) || 0))[0];
+  // 고무는 통솔이 가장 높은 장수가 북을 친다.
+  const a = subj.sort((p, q) => ((q.gen && q.gen.lead) || 0) - ((p.gen && p.gen.lead) || 0))[0];
   if (a) state.sendOrder({ type: "valor", kind, armyId: a.id });
 }
 document.querySelectorAll("#orders button[data-valor]").forEach((b) => { b.onclick = () => issueValor(b.dataset.valor); });
 window.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "")) return;
-  const kind = { KeyZ: "charge", KeyX: "rally", KeyC: "duel" }[e.code];
+  const kind = { KeyZ: "charge", KeyX: "rally" }[e.code];
   if (kind) issueValor(kind);
 });
 

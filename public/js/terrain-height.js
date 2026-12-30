@@ -63,5 +63,15 @@ function tileElevations(map) {
   return out;
 }
 
-return { buildBattleHeights, tileElevations };
+// 타일 면의 가파르기 (높이 변화 / 거리). 1 = 45도.
+function tileSteepness(map) {
+  const { heights, gw } = buildBattleHeights(map), w = map.width, h = map.height, out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const a = heights[y * gw + x], b = heights[y * gw + x + 1], c = heights[(y + 1) * gw + x], d = heights[(y + 1) * gw + x + 1];
+    out[y * w + x] = (Math.hypot(b - a, c - a) + Math.hypot(d - c, d - b)) / 2;
+  }
+  return out;
+}
+
+return { buildBattleHeights, tileElevations, tileSteepness };
 });

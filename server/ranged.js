@@ -10,6 +10,7 @@
 const { tileAt } = require("./map");
 const weatherMod = require("./weather");
 const battleMod = require("./battle");
+const physics = require("./physics");
 
 const RANGED = {
   archer:   { name: "궁병", range: 7.0, rate: 0.00062, vs: { infantry: 1.0, cavalry: 1.05, archer: 1.15, crossbow: 1.1 }, arc: 1 },
@@ -77,6 +78,7 @@ function pickTarget(game, a, armies) {
 
 // hooks: { applyDamage(unit, raw) → 실제 손실, pushEvent(game, ownerId, text), stepFacing(a, dt) }
 function stepRanged(game, dt, hooks) {
+  if (game.battle) landVolleys(game, hooks);
   const shooters = game.armies.filter((a) => canShoot(game, a));
   if (!shooters.length) return;
   const byId = new Map(game.armies.map((a) => [a.id, a]));
@@ -94,6 +96,7 @@ function stepRanged(game, dt, hooks) {
     if (a.ammo == null) a.ammo = 100;
     const use = Math.min(dt, a.ammo / AMMO_PER_SEC);
     a.ammo = Math.max(0, a.ammo - AMMO_PER_SEC * dt);
+    if (game.battle) { shootVolley(game, a, t, use, wx, hooks); hooks.stepFacing(a, dt); continue; }
 
     const tile = tileAt(game.map, t.x, t.y)?.id;
     const cover = tile === "forest" ? 0.5 : tile === "mountain" || tile === "hill" ? 0.85 : 1;
@@ -129,11 +132,82 @@ function stepRanged(game, dt, hooks) {
   }
 }
 
-// 공격 명령 중 사거리에 든 원거리 부대는 전진을 멈추고 쏜다.
-function holdsPosition(game, a) {
-  return isRanged(a) && a.state === "attack" && a._fireT != null && game.simTime - a._fireT < 1.2 && a.ammo >= 1;
+// --- 전장의 화살: 진짜로 날아간다 ----------------------------------------------
+// 일제 사격 한 번이 한 무리의 화살이다. 표적이 걷는 방향을 내다보고 쏘지만, 날아가는
+// 동안 방향을 틀면 빗나간다. 떨어진 자리에 누가 얼마나 빽빽이 서 있느냐가 피해를 정한다.
+const VOLLEY_SEC = 3.4;
+function flightSec(type, D) { return (type === "archer" ? 1.1 + D * 0.17 : 0.32 + D * 0.09); }
+function shootVolley(game, a, t, use, wx, hooks) {
+  const def = RANGED[a.type];
+  a._threatX = t.x; a._threatY = t.y; a._threatT = game.simTime;
+  a._volAcc = (a._volAcc == null ? VOLLEY_SEC * 0.6 : a._volAcc) + use;
+  if (a._volAcc < VOLLEY_SEC) return;
+  const worth = Math.floor(a._volAcc / VOLLEY_SEC) * VOLLEY_SEC;
+  a._volAcc -= worth;
+  const D = dist3(game, a, t), T = flightSec(a.type, D), aim = 0.4 + a.training / 100 * 0.6;
+  const x = t.x + (t._vx || 0) * T * aim, y = t.y + (t._vy || 0) * T * aim;
+  const skill = (0.7 + a.training / 100 * 0.55) * (0.6 + a.morale / 100 * 0.5) * (1 - a.fatigue / 100 * 0.35)
+    * (a._gen ? Math.max(0.85, 1 + (a._gen.lead - 60) * 0.004) : 1);
+  const men = Math.min(a.strength, 900 + a.strength * 0.7);
+  // 떨어지며 붙는 힘: 고지에서 쏘면 더 깊이 박힌다.
+  const drop = Math.max(0.75, Math.min(1.4, 1 + (elevAt(game, a) - elevAt(game, t)) * 0.07));
+  (game._volleys = game._volleys || []).push({
+    at: game.simTime + T, x, y, from: a, type: a.type, ownerId: a.ownerId, D,
+    r: (def.arc ? 0.7 + D * 0.11 : 0.45 + D * 0.07) * (wx < 0.75 ? 1.5 : 1),
+    dmg: men * def.rate * (game.combatRateMul || 1) * wx * skill * drop * (1 - 0.35 * Math.min(1, D / rangeOf(game, a, t))) * worth,
+  });
+  a._sameN = a._volFor === t.id ? (a._sameN || 0) + 1 : 0; a._volFor = t.id;
+  a._few = a._sameN > 24 || t.strength < 150 + a.strength * 0.15;          // 얼마 안 남았거나 오래 쏘아도 안 무너지는 적에게는 다가간다
+  a._fireT = game.simTime; a._volN = ((a._volN || 0) + 1) % 1000;
+  a._shotX = Math.round(x * 2) / 2; a._shotY = Math.round(y * 2) / 2;
+  if (!t._underFireT || game.simTime - t._underFireT > 45) {
+    hooks.pushEvent(game, t.ownerId, `${t.name} 화살 세례를 받고 있다!`);
+    hooks.pushEvent(game, a.ownerId, `${a.name} 사격 개시 — ${def.name}`);
+    t._underFireT = game.simTime - 0.001;
+  }
+  if (a.ammo < 1) hooks.pushEvent(game, a.ownerId, `${a.name} 화살이 바닥났다! 보급선에 두면 다시 채운다`);
+}
+function landVolleys(game, hooks) {
+  const q = game._volleys; if (!q || !q.length) return;
+  game._volleys = q.filter((v) => v.at > game.simTime);
+  for (const v of q) {
+    if (v.at > game.simTime) continue;
+    const def = RANGED[v.type], hit = []; let sum = 0;
+    for (const u of game.armies) {
+      if (!u.alive || u === v.from) continue;
+      const foe = game.isHostile(v.ownerId, u.ownerId);
+      if (!foe && !(inMelee(game, u))) continue;                       // 아군은 적과 뒤엉켰을 때만 휘말린다
+      const [w, dp] = physics.dims(u), body = Math.sqrt(w * dp) * 0.56, d = Math.hypot(u.x - v.x, u.y - v.y);
+      const out = Math.max(0, d - body * 0.6) / (body * 0.4 + v.r);
+      let k = Math.exp(-out * out * 1.6);
+      if (k < 0.03) continue;
+      k *= Math.min(1, body / v.r);                                    // 작은 표적에는 화살이 흩어진다
+      if (!foe) k *= 0.22;
+      hit.push([u, k, foe]); sum += k;
+    }
+    const norm = sum > 1 ? 1 / sum : 1;
+    for (const [u, k, foe] of hit) {
+      const tile = tileAt(game.map, u.x, u.y)?.id, city = game.cityAt(u.x, u.y);
+      const cover = tile === "forest" ? 0.5 : tile === "mountain" || tile === "hill" ? 0.85 : 1;
+      const walls = city && city.ownerId === u.ownerId ? 0.75 : 1, fort = 1 - 0.1 * (u.fortLevel || 0);
+      // 밀집할수록 잘 맞는다. 방진은 방패를 머리 위로 잇는다. 포위돼 뭉치면 피할 데가 없다.
+      const form = (u.formation === "bangwon" ? 0.7 : u.formation === "jangsa" ? 0.85 : u.formation === "hakik" ? 0.92 : 1.1) * (1 + 0.5 * Math.max(0, (u._cover || 0) - 0.4));
+      const loss = hooks.applyDamage(u, Math.min(v.dmg * k * norm * (def.vs[u.type] || 1) * cover * walls * fort * form, u.strength * 0.5));
+      u.morale = Math.max(0, u.morale - (loss / Math.max(1, u.strength)) * 55);
+      u._underFireT = game.simTime;
+      const ea = game.empires[v.ownerId], et = game.empires[u.ownerId];
+      if (foe && ea && ea.stats) ea.stats.kills += loss;
+      if (foe && loss) require("./valor").stat(game, v.ownerId, "arrows", loss);
+      if (et && et.stats) et.stats.losses += loss;
+    }
+  }
 }
 
-const firing = (game, a) => (a._fireT != null && game.simTime - a._fireT < 2.5 ? [a._shotX, a._shotY] : null);
+// 공격 명령 중 사거리에 든 원거리 부대는 전진을 멈추고 쏜다.
+function holdsPosition(game, a) {
+  return isRanged(a) && !a._few && a.state === "attack" && a._fireT != null && game.simTime - a._fireT < (game.battle ? VOLLEY_SEC + 0.8 : 1.2) && a.ammo >= 1;
+}
+
+const firing = (game, a) => (a._fireT != null && game.simTime - a._fireT < (game.battle ? VOLLEY_SEC + 1 : 2.5) ? [a._shotX, a._shotY] : null);
 
 module.exports = { RANGED, isRanged, rangeOf, stepRanged, holdsPosition, firing };

@@ -114,11 +114,11 @@ M3.makeFX = function (heightAt) {
       for (let i = 0; i < 2; i++) emit(2, x, heightAt(x, z) + 0.09, z, rnd(-0.2, 0.2), rnd(0.1, 0.4), rnd(-0.2, 0.2), rnd(0.02, 0.05), rnd(0.2, 0.4));
     },
     // 한 발. lob: 곡사 높이(타일), 0 에 가까우면 직사.
-    arrow(x0, z0, x1, z1, lob, delay) {
+    arrow(x0, z0, x1, z1, lob, delay, slow) {
       const a = arrows[aHead]; aHead = (aHead + 1) % MAX_ARROW;
       const D = Math.hypot(x1 - x0, z1 - z0);
       a.x0 = x0; a.z0 = z0; a.y0 = heightAt(x0, z0) + 0.6 * K; a.x1 = x1; a.z1 = z1; a.y1 = heightAt(x1, z1) + 0.02;
-      a.lob = lob; a.T = lob > 0.8 ? 0.55 + D * 0.085 : 0.16 + D * 0.045; a.t = -delay; a.stick = rnd(3, 7); a.on = true; a.landed = false;
+      a.lob = lob; a.T = (lob > 0.8 ? 0.55 + D * 0.085 : 0.16 + D * 0.045) * (slow || 1);      // 서버의 비행 시간과 같다 a.t = -delay; a.stick = rnd(3, 7); a.on = true; a.landed = false;
     },
     fallen(hex, type, x, z, yaw) {
       const b = bodyPool(hex, type), i = b.head; b.head = (b.head + 1) % MAX_BODY;
