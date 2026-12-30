@@ -49,6 +49,7 @@ function runBotAI(game, playerId) {
     if (game.simTime - mem.lastDecide >= Math.max(1.5, 4 * t.decideMul)) {
       mem.lastDecide = game.simTime;
       battleBotTurn(game, playerId, mem, t);
+      require("./valor").botTurn(game, playerId, require("./empire").releaseGeneral);
     }
     stratMod.botStratagemTurn(game, playerId);
     return;
@@ -353,7 +354,7 @@ function pickBuildOrder(c, emp, game, opts) {
   if (game.day < 8 && role === "conquer") role = "expand"; // early-game safety
   // Two unit types only. Cavalry bias depends on the chosen role.
   const cavalryProb = role === "conquer" ? 0.45 : role === "guard" ? 0.10 : 0.25;
-  const unitType = Math.random() < cavalryProb ? "cavalry" : "infantry";
+  const unitType = Math.random() < cavalryProb ? "cavalry" : require("./empire").footType(role);
 
   // Affordability check at AI side (server validates anyway).
   const def = require("./empire").FORM_RATES[unitType];

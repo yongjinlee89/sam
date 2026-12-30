@@ -1625,6 +1625,7 @@ function draw() {
       const t = Date.now();
       // 바닥 화염 글로우: 전장이 주황빛으로 일렁인다. 명멸 주기를 부대 id 로
       // 어긋나게 해 여러 전투가 같은 박자로 깜빡이지 않게 한다.
+      if (flat) {
       const flick = 0.75 + 0.25 * Math.sin(t / 130 + (a.id.charCodeAt(1) || 0) * 1.7);
       const glowR = Math.max(14, r * z * 1.6);
       const glow = ctx.createRadialGradient(cs.x, cs.y, 0, cs.x, cs.y, glowR);
@@ -1646,6 +1647,7 @@ function draw() {
         ctx.arc(sx2, sy2, sr, 0, Math.PI * 2);
         ctx.fill();
       }
+      }
       // Crossed-swords badge with glow — pulses so the eye finds battles fast.
       const pulse = 0.85 + Math.sin(t / 180) * 0.15;
       const fs = Math.max(13, Math.min(26, z * 1.4)) * pulse;
@@ -1655,7 +1657,7 @@ function draw() {
       ctx.shadowColor = "rgba(255,80,30,0.9)";
       ctx.shadowBlur = 8;
       ctx.fillStyle = "#fff0d0";
-      ctx.fillText("⚔", cs.x, cs.y - r * z - fs * 0.5);
+      if (flat) ctx.fillText("⚔", cs.x, cs.y - r * z - fs * 0.5);
       ctx.shadowBlur = 0;
     }
 
@@ -1714,7 +1716,7 @@ function draw() {
       const tip = tileToScreen(hx + Math.cos(a.facing) * fl, hy + Math.sin(a.facing) * fl);
       const base = tileToScreen(hx + Math.cos(a.facing) * (r * 0.6), hy + Math.sin(a.facing) * (r * 0.6));
       const ang = Math.atan2(tip.y - base.y, tip.x - base.x);
-      const ah = Math.max(6, z * 0.5);
+      const ah = Math.max(6, Math.min(16, z * 0.5));
       ctx.strokeStyle = a.inCombat ? "rgba(255,120,70,0.9)" : "rgba(255,235,170,0.85)";
       ctx.lineWidth = 2.2;
       ctx.beginPath();
@@ -1733,9 +1735,21 @@ function draw() {
     // Banner with strength label
     // 도시 주둔 부대는 배너를 성곽 위로 올려 성이 보이게 한다.
     // 3D 에서는 병사를 가리지 않도록 군기 높이 위로 띄운다.
-    const by = onCity ? cs.y - z * 2.6 : flat ? cs.y : cs.y - Math.max(16, z * 1.55);
+    let by = onCity ? cs.y - Math.min(200, z * 2.6) : flat ? cs.y : cs.y - Math.max(16, Math.min(150, z * 1.3));
     const bw = Math.max(46, Math.min(z * r * 0.95, 110));
     const bh = z >= 12 ? 17 : 13;
+    // 표식끼리 겹치면 위로 비켜 올린다 — 난전에서도 병력 숫자가 읽히게.
+    if (!flat) for (let k = 0; k < 8; k++) {
+      const hit = state.labelRects.find((q) => q.kind === "army" && Math.abs((q.x0 + q.x1) / 2 - cs.x) < (q.x1 - q.x0 + bw) / 2 + 14
+        && by - bh / 2 - 14 < q.y1 - 3 && by + bh / 2 + 3 > q.y0);
+      if (!hit) break;
+      by = hit.y0 - bh / 2 - 2;
+    }
+    if (!flat && a.inCombat) {
+      ctx.font = "bold 17px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillStyle = "#fff0d0"; ctx.shadowColor = "rgba(255,80,30,0.9)"; ctx.shadowBlur = 6;
+      ctx.fillText("⚔", cs.x - bw / 2 - 12, by); ctx.shadowBlur = 0;
+    }
     state.labelRects.push({ kind: "army", id: a.id, ownerId: a.ownerId,
       x0: cs.x - bw / 2 - 4, x1: cs.x + bw / 2 + 4, y0: by - bh / 2 - 16, y1: by + bh / 2 + 4 });
     ctx.fillStyle = "rgba(243,235,213,0.94)";
@@ -1753,8 +1767,36 @@ function draw() {
       ctx.beginPath();
       ctx.moveTo(ix, iy - 5); ctx.lineTo(ix + 5, iy + 4); ctx.lineTo(ix - 5, iy + 4);
       ctx.closePath(); ctx.fill();
+    } else if (a.type === "archer" || a.type === "crossbow") {
+      ctx.font = "bold 12px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(a.type === "archer" ? "弓" : "弩", ix, iy + 0.5);
     } else {
       ctx.beginPath(); ctx.arc(ix, iy, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+    // 손실 숫자가 표식 위로 떠오른다
+    if (state.floatText && state.floatText.length) {
+      const nowF = performance.now();
+      state.floatText = state.floatText.filter((f) => nowF - f.t < 1300);
+      for (const f of state.floatText) {
+        if (f.id !== a.id) continue;
+        const k = (nowF - f.t) / 1300;
+        ctx.globalAlpha = 1 - k * k;
+        ctx.font = "bold 14px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(20,10,5,0.85)";
+        ctx.fillStyle = f.own ? "#ff6a50" : "#ffe08a";
+        const fxx = cs.x + bw / 2 + 16 + f.j * 14, fy = by - k * 26;
+        ctx.strokeText("-" + f.n, fxx, fy); ctx.fillText("-" + f.n, fxx, fy);
+        ctx.globalAlpha = 1;
+      }
+    }
+    // 2D 지도: 사격 궤적
+    if (flat && a.shot) {
+      const ts = tileToScreen(a.shot[0], a.shot[1]);
+      ctx.setLineDash([5, 9]); ctx.lineDashOffset = -(Date.now() / 14) % 14;
+      ctx.strokeStyle = "rgba(60,40,20,0.75)"; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(cs.x, cs.y);
+      ctx.quadraticCurveTo((cs.x + ts.x) / 2, (cs.y + ts.y) / 2 - (a.type === "archer" ? z * 1.6 : 0), ts.x, ts.y);
+      ctx.stroke(); ctx.setLineDash([]); ctx.lineDashOffset = 0;
     }
 
     ctx.fillStyle = "#241a0e";
@@ -1769,6 +1811,7 @@ function draw() {
       if (a.general) parts.push("★" + a.general);
       if (z >= 12 && a.formation) parts.push(a.forming ? "재정렬" : formLabel(a.formation));
       if (isMine && z >= 12) parts.push(stateLabel(a.state) + (a.fortLevel ? " ⛫" + a.fortLevel : ""));
+      if (a.charging) parts.push("돌격!");
       if (parts.length) {
         const lbl = parts.join(" · ");
         ctx.font = a.general ? "bold 10px sans-serif" : "10px sans-serif";
@@ -1832,6 +1875,8 @@ function draw() {
   drawWeatherFX(v);
   drawVignette();
   drawSeal();
+
+  drawDuel();
 
   // 계절 전환 배너 — 중앙 대형 오버레이, 마지막 1초간 페이드아웃.
   if (state.seasonBanner) {
@@ -1907,6 +1952,46 @@ function draw() {
 function formatStrength(n) {
   if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
   return String(n);
+}
+// 일기토 연출: 두 장수가 마주 달려와 부딪치고, 승자가 남는다.
+function drawDuel() {
+  const now = performance.now();
+  if (!state.duelNow) {
+    if (!state.duelQueue || !state.duelQueue.length) return;
+    state.duelNow = state.duelQueue.shift(); state.duelNow.t0 = now;
+    if (state.duelQueue.length > 2) state.duelQueue.length = 2;
+  }
+  const d = state.duelNow, t = (now - d.t0) / 1000, END = d.refuse ? 3 : 4.4;
+  if (t > END) { state.duelNow = null; return; }
+  const col = (id) => { const f = (state.factions || []).find((q) => q.id === id); return (f && f.color) || "#b08a50"; };
+  const a = Math.min(1, t * 4, (END - t) * 2), cx = window.innerWidth / 2, cy = Math.max(150, window.innerHeight * 0.18);
+  const hw = Math.min(330, window.innerWidth * 0.46), clash = 1.5, k = Math.min(1, t / clash), ease = k * k;
+  const shake = t > clash && t < clash + 0.35 ? Math.sin(t * 90) * 7 * (1 - (t - clash) / 0.35) : 0;
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(cx + shake, cy);
+  const g = ctx.createLinearGradient(-hw, 0, hw, 0);
+  g.addColorStop(0, "rgba(12,7,4,0)"); g.addColorStop(0.18, "rgba(12,7,4,.88)"); g.addColorStop(0.82, "rgba(12,7,4,.88)"); g.addColorStop(1, "rgba(12,7,4,0)");
+  ctx.fillStyle = g; ctx.fillRect(-hw, -62, hw * 2, 124);
+  ctx.strokeStyle = "rgba(233,199,121,.8)"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(-hw * 0.8, -62); ctx.lineTo(hw * 0.8, -62); ctx.moveTo(-hw * 0.8, 62); ctx.lineTo(hw * 0.8, 62); ctx.stroke();
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const over = t > clash + 0.45;
+  for (const [nm, war, own, s] of [[d.a, d.wa, d.ao, -1], [d.b, d.wb, d.bo, 1]]) {
+    const lost = over && d.win && d.win !== nm, back = d.refuse && s > 0 ? Math.max(0, t - 0.8) * 90 : 0;
+    const x = s * (hw * 0.62 - (hw * 0.62 - 92) * ease) + s * (lost ? Math.min(40, (t - clash - 0.45) * 60) : 0) + s * back;
+    ctx.globalAlpha = a * (lost ? 0.38 : 1) * Math.max(0, 1 - back / 160);
+    ctx.fillStyle = col(own); ctx.beginPath(); ctx.arc(x, -8, 34, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#e9c779"; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = "#fff6e0"; ctx.font = "900 34px 'Noto Serif KR','Batang',serif"; ctx.fillText(String(nm).charAt(0), x, -6);
+    ctx.font = "bold 14px sans-serif"; ctx.fillText(`${nm} · 무 ${war}`, x, 42);
+  }
+  ctx.globalAlpha = a;
+  if (t > clash && t < clash + 0.3 && !d.refuse) {
+    ctx.fillStyle = `rgba(255,240,200,${1 - (t - clash) / 0.3})`; ctx.beginPath(); ctx.arc(0, -8, 30 + (t - clash) * 420, 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = "#ffe08a"; ctx.font = "900 26px 'Noto Serif KR','Batang',serif";
+  if (over || (d.refuse && t > 0.9)) { ctx.shadowColor = "#000"; ctx.shadowBlur = 8; ctx.fillText(d.text, 0, 88); ctx.shadowBlur = 0; }
+  else ctx.fillText("⚔", 0, -8);
+  ctx.restore();
 }
 function stateLabel(s) {
   return ({

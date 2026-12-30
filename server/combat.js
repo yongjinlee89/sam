@@ -30,8 +30,11 @@ function unitTypeAdvantage(attType, defType) {
   // Two unit types: infantry vs cavalry. Cavalry has a flat edge in open engagements
   // (charge bonus); pay-off balance is via gold cost (cavalry 3.5× more per soldier).
   const m = {
-    infantry: { infantry: 1.0,  cavalry: 0.88 },
-    cavalry:  { infantry: 1.20, cavalry: 1.0 },
+    infantry: { infantry: 1.0,  cavalry: 0.88, archer: 1.35, crossbow: 1.28 },
+    cavalry:  { infantry: 1.20, cavalry: 1.0,  archer: 1.65, crossbow: 1.45 },
+    // 원거리 병종은 붙잡히면 약하다 — 사격은 ranged.js 가 따로 처리한다.
+    archer:   { infantry: 0.60, cavalry: 0.45, archer: 1.0,  crossbow: 0.95 },
+    crossbow: { infantry: 0.68, cavalry: 0.55, archer: 1.05, crossbow: 1.0 },
   };
   return (m[attType] && m[attType][defType]) || 1.0;
 }

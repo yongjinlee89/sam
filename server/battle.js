@@ -159,8 +159,8 @@ function generateBattlefield(width, height, seed) {
       }
     }
   };
-  clear(campA.x, campA.y, 9, false);
-  clear(campB.x, campB.y, 9, false);
+  clear(campA.x, campA.y, 11, false);
+  clear(campB.x, campB.y, 11, false);
   for (const v of villages) clear(v.x, v.y, 2, true);
 
   // 도로: 본영 → 중앙 촌락 → 반대편 본영. 강을 만나면 다리가 된다.
@@ -194,9 +194,11 @@ function generateBattlefield(width, height, seed) {
 //  중군은 본영을 지키고, 선봉·좌군·우군이 전열, 기병 둘이 양 날개의 눈과 칼.
 const ROSTER = [
   { name: "중군",       type: "infantry", strength: 4000, dx: 0,  dy: 0,  role: "guard", camp: true },
-  { name: "선봉",       type: "infantry", strength: 3000, dx: 7,  dy: 0,  role: "attack" },
-  { name: "좌군",       type: "infantry", strength: 3000, dx: 4,  dy: -6, role: "attack" },
-  { name: "우군",       type: "infantry", strength: 3000, dx: 4,  dy: 6,  role: "attack" },
+  { name: "선봉",       type: "infantry", strength: 3000, dx: 11, dy: 0,  role: "attack" },
+  { name: "좌군",       type: "infantry", strength: 2500, dx: 8,  dy: -7, role: "attack" },
+  { name: "우군",       type: "infantry", strength: 2500, dx: 8,  dy: 7,  role: "attack" },
+  { name: "궁병대",     type: "archer",   strength: 2000, dx: 6,  dy: -3, role: "attack" },
+  { name: "노병대",     type: "crossbow", strength: 1500, dx: 6,  dy: 3,  role: "attack" },
   { name: "좌익 기병",  type: "cavalry",  strength: 1500, dx: 2,  dy: -12, role: "attack" },
   { name: "우익 기병",  type: "cavalry",  strength: 1500, dx: 2,  dy: 12,  role: "attack" },
 ];
@@ -231,6 +233,7 @@ function isConcealed(game, army, viewerId) {
   const id = game.map.tiles[army.y * game.map.width + army.x];
   if (id !== "forest") return false;
   if (army._lastCombatT && game.simTime - army._lastCombatT < 6) return false;
+  if (army._fireT != null && game.simTime - army._fireT < 6) return false;    // 화살이 날아온 곳은 들통난다
   for (const b of game.armies) {
     if (!b.alive || b.ownerId !== viewerId) continue;
     if (Math.max(Math.abs(b.x - army.x), Math.abs(b.y - army.y)) <= REVEAL_R) return false;

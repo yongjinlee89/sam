@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#1a1410" />
 <title>삼국 황제 시뮬레이션</title>
-<link rel="stylesheet" href="/css/style.css?v=20261231" />
+<link rel="stylesheet" href="/css/style.css?v=20261237" />
 </head>
 <body>
 
@@ -123,6 +123,14 @@
         <button data-order="split">분할</button>
         <button data-order="merge">합병</button>
         <button data-order="spy">세작(50G)</button>
+      </div>
+      <div id="valorRow" class="hidden">
+        <div class="group-label" style="margin-top:8px">전술</div>
+        <div class="ord-row">
+          <button data-valor="charge" title="14초간 피해 +35%, 행군 +40%. 받는 피해 +12%, 피로 +12">🐎 돌격 <kbd>Z</kbd></button>
+          <button data-valor="rally" title="8칸 안 모든 아군 사기 상승, 피로 회복 (전군 공용)">🥁 고무 <kbd>X</kbd></button>
+          <button data-valor="duel" title="5칸 안 적장에게 도전. 이기면 적 사기 -18, 지면 되돌아온다">⚔ 일기토 <kbd>C</kbd></button>
+        </div>
       </div>
       <div class="group-label" style="margin-top:8px">진형 <span id="formState" class="muted small"></span></div>
       <div class="ord-row">
@@ -324,6 +332,9 @@
     </div>
   </div>
 
+  <div id="forceBar" class="hidden" title="전세 — 개전 때와 비교한 양군의 남은 병력">
+    <span id="fbMe"></span><div class="fb-track"><i id="fbFill"></i></div><span id="fbFoe"></span>
+  </div>
   <div id="toast" class="hidden"></div>
 
   <div id="hud-bottom">
@@ -333,19 +344,22 @@
   <div id="winOverlay" class="overlay hidden">
     <div class="panel">
       <h2 id="winText">승리</h2>
+      <div id="winReport" class="hidden"></div>
+      <button id="btnAgain" class="hidden">⚔ 다시 한 판</button>
       <button id="btnBackToLobby">로비로</button>
     </div>
   </div>
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/js/client.js?v=20261231"></script>
+<script src="/js/client.js?v=20261237"></script>
 <script src="/vendor/three.min.js"></script>
-<script src="/js/renderer.js?v=20261231"></script>
-<script src="/js/models3d.js?v=20261231"></script>
-<script src="/js/renderer3d.js?v=20261231"></script>
-<script src="/js/input.js?v=20261231"></script>
-<script src="/js/voice.js?v=20261231"></script>
-<script src="/js/ui.js?v=20261231"></script>
+<script src="/js/renderer.js?v=20261237"></script>
+<script src="/js/models3d.js?v=20261237"></script>
+<script src="/js/fx3d.js?v=20261237"></script>
+<script src="/js/renderer3d.js?v=20261237"></script>
+<script src="/js/input.js?v=20261237"></script>
+<script src="/js/voice.js?v=20261237"></script>
+<script src="/js/ui.js?v=20261237"></script>
 </body>
 </html>

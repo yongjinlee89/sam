@@ -37,6 +37,8 @@ const UNIT_TEMPLATES = {
 const FORM_RATES = {
   infantry: { name: "보병", goldPerSoldier: 0.18, manpowerMul: 1.00, baseDays: 2.4, type: "infantry", visionBase: 6 },
   cavalry:  { name: "기병", goldPerSoldier: 0.62, manpowerMul: 1.30, baseDays: 4.2, type: "cavalry",  visionBase: 8 },
+  archer:   { name: "궁병", goldPerSoldier: 0.30, manpowerMul: 1.05, baseDays: 3.0, type: "archer",   visionBase: 8 },
+  crossbow: { name: "노병", goldPerSoldier: 0.42, manpowerMul: 1.10, baseDays: 3.6, type: "crossbow", visionBase: 7 },
 };
 const ROLE_LABELS = {
   guard:   "수비군",
@@ -353,6 +355,12 @@ function enqueueBuild(city, empire, kind, key) {
 
 // Form an army of arbitrary size with a specific type and role.
 // role ∈ "guard" | "delegate" | "conquer"
+// 보병 계열 안에서의 병종 추첨: 수비군은 성벽 위의 궁노를, 공격군은 보병을 선호한다.
+function footType(role) {
+  const r = Math.random(), k = role === "guard" ? 0.35 : role === "conquer" ? 0.18 : 0.15;
+  return r < k * 0.6 ? "archer" : r < k ? "crossbow" : "infantry";
+}
+
 function enqueueFormation(city, empire, type, size, role) {
   if (city.ownerId !== empire.id) return { ok: false, error: "내 도시가 아닙니다" };
   const def = FORM_RATES[type];
@@ -681,9 +689,9 @@ function autoFormOne(game, playerId) {
   // cheap, walls love them.
   const r = Math.random();
   let unitType;
-  if (role === "conquer")     unitType = r < 0.60 ? "cavalry" : "infantry";
-  else if (role === "guard")  unitType = r < 0.10 ? "cavalry" : "infantry";
-  else /* expand */           unitType = r < 0.40 ? "cavalry" : "infantry";
+  if (role === "conquer")     unitType = r < 0.60 ? "cavalry" : footType(role);
+  else if (role === "guard")  unitType = r < 0.10 ? "cavalry" : footType(role);
+  else /* expand */           unitType = r < 0.40 ? "cavalry" : footType(role);
 
   // 2026-05 fifth pass: added 12k/18k tiers so resource-rich (brutal especially)
   // empires actually field 大軍. Before this, autoForm capped at 8k so a brutal
@@ -1305,7 +1313,7 @@ function deployManpower(game, playerId, amount, forceUnitType) {
   if (amount < 400) return { ok: false, error: "병력이 너무 적습니다 (최소 400)" };
 
   // Forced unit type from UI ("infantry"/"cavalry") or null/"mixed" for role-based pick.
-  const forcedType = (forceUnitType === "infantry" || forceUnitType === "cavalry") ? forceUnitType : null;
+  const forcedType = Object.prototype.hasOwnProperty.call(FORM_RATES, forceUnitType || "") ? forceUnitType : null;
 
   // Chunk size adapts to amount. Small deploys spread across a few squad-size
   // units; large deploys (大軍) consolidate into massive formations.
@@ -1359,7 +1367,7 @@ function deployManpower(game, playerId, amount, forceUnitType) {
       unitType = forcedType;
     } else {
       const cavalryProb = role === "conquer" ? 0.45 : role === "guard" ? 0.10 : 0.25;
-      unitType = Math.random() < cavalryProb ? "cavalry" : "infantry";
+      unitType = Math.random() < cavalryProb ? "cavalry" : footType(role);
     }
 
     const def = FORM_RATES[unitType];
@@ -1372,7 +1380,7 @@ function deployManpower(game, playerId, amount, forceUnitType) {
     // (unless user explicitly forced cavalry — then stop instead of swapping).
     const gNeed = Math.ceil(def.goldPerSoldier * sz);
     if (emp.gold < gNeed) {
-      if (forcedType === "cavalry" || unitType === "infantry") break;
+      if (forcedType || unitType === "infantry") break;
       // Auto-fallback infantry size (recompute against infantry mp).
       const infDef = FORM_RATES.infantry;
       const infSz = Math.min(chunkSize, Math.floor(mpBudget / infDef.manpowerMul));
@@ -1446,6 +1454,7 @@ function moveCapital(game, playerId, cityId) {
 }
 
 module.exports = {
+  footType,
   BUILDINGS, UNIT_TEMPLATES, FORM_RATES, ROLE_LABELS,
   TAX_MUL, CONSCRIPT_MUL,
   makeEmpire, makeCity, cityVisionRadius, cityFortLevel,

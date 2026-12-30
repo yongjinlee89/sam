@@ -17,6 +17,8 @@ const BUILDINGS = {
 const FORM = {
   infantry: { name: "보병", goldPer: 0.22, mpMul: 1.00, baseDays: 4 },
   cavalry:  { name: "기병", goldPer: 0.78, mpMul: 1.30, baseDays: 7 },
+  archer:   { name: "궁병", goldPer: 0.30, mpMul: 1.05, baseDays: 3.0 },
+  crossbow: { name: "노병", goldPer: 0.42, mpMul: 1.10, baseDays: 3.6 },
 };
 const ROLES = {
   guard:   { label: "수비군", desc: "도시에 주둔, 접근하는 적 요격" },
@@ -109,6 +111,20 @@ function updateUI() {
     if (battle && state.toast) state.toast("전투 개시 — 적 본영을 함락하거나 적군을 전멸시켜라");
   }
 
+  const fb = $("forceBar");
+  if (fb) {
+    fb.classList.toggle("hidden", !v.forces);
+    if (v.forces) {
+      const f = v.forces, hex = (id) => { const c = (v.factions.find((q) => q.id === id) || {}).color; return c || ""; };
+      $("fbMe").textContent = `아군 ${f.me}%`; $("fbFoe").textContent = `적군 ${f.foe}%`;
+      $("fbFill").style.width = (f.me + f.foe ? f.me / (f.me + f.foe) * 100 : 50) + "%";
+      const own = hex(v.you), foe = hex(f.foeId);
+      if (typeof own === "string" && own) $("fbFill").style.background = own;
+      if (typeof foe === "string" && foe) fb.querySelector(".fb-track").style.background = foe;
+    }
+  }
+  updateValor(v);
+
   if (v.empire) {
     const rate = (n) => {
       if (n == null || !isFinite(n)) return "";
@@ -181,6 +197,7 @@ function updateUI() {
       ${stat("피로", Math.round(a.fatigue), a.fatigue / 100, "#9c7a4a", true)}
       ${stat("훈련", Math.round(a.training), a.training / 100, "#6b9c5a")}
       <div class="stat"><span class="lbl">군량</span><span class="val">${supplyMsg}</span></div>
+      ${a.ammo != null ? stat("화살", a.ammo + "%", a.ammo / 100, "#c9a24a") : ""}
       ${formLine}
       ${a.state === "build" ? `<div class="stat"><span class="lbl">축성</span><span class="val">${Math.round(a.fortBuildProgress * 100)}%</span></div>` : ""}
     `;
@@ -236,7 +253,7 @@ function updateUI() {
     if (ev.ownerId && ev.ownerId !== v.you) continue;
     const li = document.createElement("li");
     if (/차단|붕괴|전멸|와해|굶|점령됨/.test(ev.text)) li.className = "urgent";
-    li.textContent = `D${ev.day}: ${ev.text}`;
+    li.textContent = `D${ev.day}: ${state.josa(ev.text)}`;
     ul.appendChild(li);
   }
 }
@@ -403,7 +420,7 @@ function stat(label, valueStr, frac, color, invert) {
     <div class="bar"><div class="fill" style="width:${(fill*100).toFixed(0)}%; background:${color}"></div></div>
   `;
 }
-function typeLabel(t) { return ({ infantry: "보병", cavalry: "기병" })[t] || t; }
+function typeLabel(t) { return ({ infantry: "보병", cavalry: "기병", archer: "궁병", crossbow: "노병" })[t] || t; }
 function stateLabel(s) {
   return ({ march: "행군중", defend: "수비", fortified: "주둔", build: "축성중", attack: "공격중", retreat: "후퇴", skirmish: "교란" })[s] || s;
 }
@@ -486,6 +503,40 @@ document.querySelectorAll("#orders button[data-order]").forEach((b) => {
     }
     updateUI();
   };
+});
+
+// 전술 명령: 돌격(묶음 전체) · 고무(전군 공용) · 일기토(대표 부대)
+function valorSubjects(v) { const ids = new Set(commandIds()); return v.armies.filter((a) => ids.has(a.id) && a.ownerId === v.you); }
+function updateValor(v) {
+  const row = $("valorRow"); if (!row) return;
+  row.classList.toggle("hidden", v.mode !== "battle");
+  if (v.mode !== "battle") return;
+  const subj = valorSubjects(v), now = v.simTime, k = v.speed || 2;
+  const left = { charge: subj.length ? Math.min(...subj.map((a) => (a.chargeAt || 0) - now)) : 0,
+    rally: ((v.forces && v.forces.rallyAt) || 0) - now, duel: subj.length ? Math.min(...subj.map((a) => (a.duelAt || 0) - now)) : 0 };
+  const name = { charge: ["🐎 돌격", "Z"], rally: ["🥁 고무", "X"], duel: ["⚔ 일기토", "C"] };
+  for (const b of row.querySelectorAll("button")) {
+    const key = b.dataset.valor, s = Math.ceil(left[key] / k);
+    const label = name[key][0] + (left[key] > 0 ? ` ${s}초` : ` <kbd>${name[key][1]}</kbd>`);
+    if (b.dataset.l !== label) { b.dataset.l = label; b.innerHTML = label; }
+    b.classList.toggle("disabled", left[key] > 0 || (key === "duel" && !subj.some((a) => a.general)));
+  }
+}
+function issueValor(kind) {
+  const v = state.gameView; if (!v || v.mode !== "battle") return;
+  const subj = valorSubjects(v); if (!subj.length) return;
+  if (kind === "charge") { for (const a of subj) if (subj.length === 1 || (a.chargeAt || 0) <= v.simTime) state.sendOrder({ type: "valor", kind, armyId: a.id }); return; }
+  // 고무는 통솔, 일기토는 무력이 가장 높은 장수가 나선다.
+  const stat = kind === "duel" ? "war" : "lead";
+  const pool = kind === "duel" ? subj.filter((a) => subj.length === 1 || (a.duelAt || 0) <= v.simTime) : subj;
+  const a = pool.sort((p, q) => ((q.gen && q.gen[stat]) || 0) - ((p.gen && p.gen[stat]) || 0))[0];
+  if (a) state.sendOrder({ type: "valor", kind, armyId: a.id });
+}
+document.querySelectorAll("#orders button[data-valor]").forEach((b) => { b.onclick = () => issueValor(b.dataset.valor); });
+window.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "")) return;
+  const kind = { KeyZ: "charge", KeyX: "rally", KeyC: "duel" }[e.code];
+  if (kind) issueValor(kind);
 });
 
 // 진형 버튼 — 단일/묶음 모두. 전환에는 재정렬 시간이 걸린다(서버가 타이머를 건다).
@@ -769,8 +820,8 @@ function renderArmiesNewForm() {
   const f = Math.max(0, Math.min(1, state.deployUI.fraction));
   const utype = state.deployUI.unitType;
   // gold per soldier and mp per soldier per type (mixed = ~70% inf / 30% cav blend).
-  const goldPerSoldier = utype === "cavalry" ? 0.62 : utype === "infantry" ? 0.18 : 0.30;
-  const mpPer = utype === "cavalry" ? 1.3 : utype === "infantry" ? 1.0 : 1.07;
+  const goldPerSoldier = utype === "cavalry" ? 0.62 : utype === "infantry" ? 0.18 : utype === "crossbow" ? 0.42 : 0.30;
+  const mpPer = utype === "cavalry" ? 1.3 : utype === "infantry" ? 1.0 : utype === "archer" ? 1.05 : utype === "crossbow" ? 1.1 : 1.07;
   const mpToSpend = Math.floor(mp * f);
   // soldiers we'll actually field given the mp budget and the per-soldier mp cost.
   const amount = Math.floor(mpToSpend / mpPer);
@@ -787,6 +838,8 @@ function renderArmiesNewForm() {
     { k: "mixed",   label: "혼합" },
     { k: "infantry", label: "보병" },
     { k: "cavalry",  label: "기병" },
+    { k: "archer",   label: "궁병" },
+    { k: "crossbow", label: "노병" },
   ].map((t) => `<button data-utype="${t.k}" class="${utype === t.k ? 'active' : ''}">${t.label}</button>`).join("");
 
   const ratioLine = delegated
@@ -831,7 +884,7 @@ function renderArmiesNewForm() {
     <div class="form-row">${fracBtns}</div>
     <div class="muted small" style="padding:4px 0">
       → ${amount.toLocaleString()}명 동원 · 약 💰${goldEst.toLocaleString()}
-      ${utype === "cavalry" ? " · 기병은 장정 1.3배 소모" : ""}
+      ${({ cavalry: " · 기병은 장정 1.3배 소모", archer: " · 사거리 7, 붙잡히면 약함", crossbow: " · 사거리 5, 기병에 강함" })[utype] || ""}
     </div>
     <div class="muted small" style="padding:0 0 4px">${ratioLine}</div>
     <div class="muted small" style="padding:0 0 6px">${barracksLine}</div>

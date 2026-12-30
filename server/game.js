@@ -11,6 +11,8 @@ const diploMod = require("./diplomacy");
 const stratMod = require("./stratagem");
 const formMod = require("./formation");
 const battleMod = require("./battle");
+const rangedMod = require("./ranged");
+const valorMod = require("./valor");
 
 const SEC_PER_DAY = 60;
 
@@ -28,6 +30,7 @@ function makeArmy({ id, ownerId, x, y, strength, type, name }) {
     formation: "eorin", facing: 0, formingUntil: 0,
     target: null, path: [], moveProgress: 0,
     visionBase: 7, alive: true,
+    ammo: 100,          // 화살통 % (궁병·노병만 쓴다)
     // 계략 재사용 대기 (sim sec). 0 = 언제든 사용 가능.
     stratCdUntil: 0,
     lastSupplyState: { connected: true, interdicted: false, length: 0 },
@@ -361,7 +364,7 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
   // guard armies get a commander immediately.
   empireMod.initGenerals(game);
   if (battle) {
-    // 전투 모드는 부대가 6개 — 모든 부대에 장수가 붙도록 인재풀을 6명까지 채운다.
+    // 모든 부대에 장수가 붙도록 인재풀을 부대 수만큼 채운다.
     for (const f of factions) {
       let have = game.generals.filter((g) => g.ownerId === f.id).length;
       for (const g of game.generals) {
@@ -388,6 +391,8 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
     stepArmies(game, dt);
     stepSupply(game);
     stepCombat(game, dt);
+    rangedMod.stepRanged(game, dt, { applyDamage: applyArmyDamage, pushEvent, stepFacing: formMod.stepFacing });
+    for (const a of game.armies) if (a.alive && a._underFireT === game.simTime) collapseCheck(game, a);
     stepSpies(game, dt);
     // 매복은 전투 직후에 판정한다 — 적이 막 진입한 타일에서 터져야 자연스럽다.
     stratMod.stepAmbushes(game, dt);
@@ -458,6 +463,35 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
 }
 
 // --- Armies ---
+
+// (x,y) 로 들어서면 교전 중인 아군과 대열이 겹치는가 (전투 모드 전용).
+function crowdedByFriend(game, a, x, y) {
+  for (const b of game.armies) {
+    if (b === a || !b.alive || b.ownerId !== a.ownerId || b.state === "retreat") continue;
+    if (b._lastCombatT == null || game.simTime - b._lastCombatT > 1.5) continue;
+    const d = Math.hypot(b.x - x, b.y - y);
+    if (d < (tileFootprint(a.strength) + tileFootprint(b.strength)) * 0.6 && d <= Math.hypot(b.x - a.x, b.y - a.y)) return true;
+  }
+  return false;
+}
+// 목표에서 멀어지지 않으면서 비어 있는 옆 칸으로 한 걸음 — 포위로 이어진다.
+function widenLine(game, a) {
+  if (a._widenT != null && game.simTime - a._widenT < 1.2) return;
+  a._widenT = game.simTime;
+  const goal = a.path[a.path.length - 1], cur = Math.hypot(goal.x - a.x, goal.y - a.y);
+  let best = null, bestD = cur + 0.5;
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    const x = a.x + dx, y = a.y + dy, t = (dx || dy) && tileAt(game.map, x, y);
+    if (!t || !(t.moveCost < 4) || (a._widenX === x && a._widenY === y)) continue;
+    const d = Math.hypot(goal.x - x, goal.y - y);
+    if (d < bestD && !crowdedByFriend(game, a, x, y)) { best = { x, y }; bestD = d; }
+  }
+  if (!best) return;
+  const rest = findPath(game.map, best, goal);
+  if (!rest) return;
+  a._widenX = a.x; a._widenY = a.y;              // 바로 되돌아가지 않도록
+  a.path = [best, ...rest.filter((q, i) => i > 0 || q.x !== best.x || q.y !== best.y)];
+}
 
 function stepArmies(game, dt) {
   const map = game.map;
@@ -568,6 +602,7 @@ function stepArmies(game, dt) {
         continue;
       }
       navCheck(a);
+      if (rangedMod.holdsPosition(game, a)) continue;      // 사거리 확보 — 멈춰서 쏜다
       let remaining = dt;
       // Safety bound on tiles-per-tick. At high speed (e.g. 200×) a tick covers ~20 sim
       // seconds, which can be many tiles for a fast cavalry on roads — keep this generous.
@@ -584,12 +619,25 @@ function stepArmies(game, dt) {
           break;
         }
 
+        // 전투 모드: 전열이 맞닿으면 그 선에서 싸운다. 적진 속으로 걸어 들어가 겹치지 않는다.
+        if (game.battle && a.state === "attack" && a._contactT != null && game.simTime - a._contactT < 0.6
+            && Math.hypot(next.x - a._contactX, next.y - a._contactY) < Math.hypot(a.x - a._contactX, a.y - a._contactY)) {
+          a.moveProgress = 0;
+          break;
+        }
+        // 싸우는 아군 등 뒤로 포개 들어가지 않는다 — 옆으로 돌아 전열을 넓히거나, 예비대로 기다린다.
+        if (game.battle && a.state === "attack" && crowdedByFriend(game, a, next.x, next.y)) {
+          a.moveProgress = 0;
+          widenLine(game, a);
+          break;
+        }
+
         const sizePenalty = 1 + Math.log10(Math.max(100, a.strength) / 1000) * 0.25;
         // Cavalry mobility ↑: 0.65 → 0.50 (50% faster than infantry instead of 35%).
         // Tournament data showed cavalry was border-line vs. its 3.4× gold cost;
         // the mobility edge now meaningfully cuts march+pursuit time, making the
         // gold premium worth paying for shock/conquer roles.
-        const cavBonus = a.type === "cavalry" ? 0.50 : 1.0;
+        const cavBonus = (a.type === "cavalry" ? 0.50 : 1.0) * (valorMod.isCharging(game, a) ? 0.72 : 1);
         const stateMod = a.state === "retreat" ? 0.8 : 1.0;
         const fatigueDrag = 1 + (a.fatigue / 100) * 0.4;
         const supplyDrag = a.supplyDays < 0 ? 1.5 : 1.0;
@@ -679,6 +727,32 @@ function buildArmyGrid(armies, w) {
   return grid;
 }
 
+// 사기 붕괴 → 패주, 병력 0 → 전멸. 백병전과 사격이 같은 규칙을 쓴다.
+function collapseCheck(game, u) {
+  // Don't rout while still actively engaged unless very low. Threshold 12.
+  if (u.morale < 12 && u.state !== "retreat") {
+    u.state = "retreat";
+    valorMod.onRout(game, u);
+    const ownCities = game.cities.filter((c) => c.ownerId === u.ownerId);
+    if (ownCities.length) {
+      const nearest = ownCities.reduce((best, c) => {
+        const d = Math.max(Math.abs(c.x - u.x), Math.abs(c.y - u.y));
+        return d < best.d ? { c, d } : best;
+      }, { c: ownCities[0], d: Infinity }).c;
+      const path = findPath(game.map, { x: u.x, y: u.y }, { x: nearest.x, y: nearest.y });
+      if (path) u.path = path;
+    }
+    pushEvent(game, u.ownerId, `${u.name} 사기 붕괴! 후퇴`);
+  }
+  if (u.strength <= 0) {
+    u.alive = false;
+    u.strength = 0;
+    empireMod.releaseGeneral(game, u, true); // 20% chance the general falls
+    game.supplyNodes = game.supplyNodes.filter((n) => n.fromArmy !== u.id);
+    pushEvent(game, u.ownerId, `${u.name} 전멸`);
+  }
+}
+
 function stepCombat(game, dt) {
   game._combatTick = ((game._combatTick || 0) + 1) | 0;
   const armies = game.armies.filter((a) => a.alive);
@@ -709,7 +783,12 @@ function stepCombat(game, dt) {
           // 휴전/동맹 중인 세력끼리는 접촉해도 교전하지 않는다.
           if (!game.isHostile(A.ownerId, B.ownerId)) continue;
           const d = distance(A, B);
-          if (d > engagementDistance(A, B)) continue;
+          const eng = engagementDistance(A, B);
+          if (d > eng) continue;
+          if (d <= Math.max(2, eng - 1)) {      // 전열 접촉
+            A._contactT = B._contactT = game.simTime;
+            A._contactX = B.x; A._contactY = B.y; B._contactX = A.x; B._contactY = A.y;
+          }
           pairs.push([i, j]);
           engagedBy.set(i, (engagedBy.get(i) || 0) + 1);
           engagedBy.set(j, (engagedBy.get(j) || 0) + 1);
@@ -790,6 +869,7 @@ function stepCombat(game, dt) {
           applyArmyDamage(defender, defender.strength * (gorgeTrap ? 0.06 : 0.02));
           pushEvent(game, defender.ownerId, `${gorgeTrap ? "협곡에서 매복에 걸렸다" : "급습당했다"}! ${defender.name} 사기 -${shock}`);
           pushEvent(game, attacker.ownerId, `${attacker.name} ${gorgeTrap ? "협곡 매복 — " : ""}급습 성공!`);
+          valorMod.stat(game, attacker.ownerId, gorgeTrap ? "gorge" : "raids");
         }
       }
       // 측면/배후 피습 전령 (저빈도).
@@ -799,8 +879,8 @@ function stepCombat(game, dt) {
       }
 
       // Apply float losses with per-unit accumulators (small per-tick losses build up correctly).
-      const aDealt = applyArmyDamage(attacker, result.attLoss);
-      const dDealt = applyArmyDamage(defender, result.defLoss);
+      const aDealt = applyArmyDamage(attacker, result.attLoss * valorMod.damageMul(game, defender, attacker));
+      const dDealt = applyArmyDamage(defender, result.defLoss * valorMod.damageMul(game, attacker, defender));
 
       // Grudge accumulation — both sides remember who hit them. Bots use this to
       // mark "원수" 세력 and prioritize their cities for retaliation. Damage value
@@ -818,32 +898,12 @@ function stepCombat(game, dt) {
       defender._lastCombatT = game.simTime;
 
       // Throttled combat log (more visible at 12% chance per damage tick).
-      if ((aDealt > 0 || dDealt > 0) && Math.random() < 0.12) {
+      if (!game.battle && (aDealt > 0 || dDealt > 0) && Math.random() < 0.12) {
         pushEvent(game, null, `전투: ${attacker.name}(-${aDealt}) vs ${defender.name}(-${dDealt})`);
       }
 
       for (const u of [attacker, defender]) {
-        // Don't rout while still actively engaged unless very low. Threshold 12.
-        if (u.morale < 12 && u.state !== "retreat") {
-          u.state = "retreat";
-          const ownCities = game.cities.filter((c) => c.ownerId === u.ownerId);
-          if (ownCities.length) {
-            const nearest = ownCities.reduce((best, c) => {
-              const d = Math.max(Math.abs(c.x - u.x), Math.abs(c.y - u.y));
-              return d < best.d ? { c, d } : best;
-            }, { c: ownCities[0], d: Infinity }).c;
-            const path = findPath(game.map, { x: u.x, y: u.y }, { x: nearest.x, y: nearest.y });
-            if (path) u.path = path;
-          }
-          pushEvent(game, u.ownerId, `${u.name} 사기 붕괴! 후퇴`);
-        }
-        if (u.strength <= 0) {
-          u.alive = false;
-          u.strength = 0;
-          empireMod.releaseGeneral(game, u, true); // 20% chance the general falls
-          game.supplyNodes = game.supplyNodes.filter((n) => n.fromArmy !== u.id);
-          pushEvent(game, u.ownerId, `${u.name} 전멸`);
-        }
+        collapseCheck(game, u);
       }
     }
   }
@@ -900,6 +960,7 @@ function stepSupply(game) {
       a.supplyDays = Math.min(a.maxSupplyDays, a.supplyDays + refill);
       // 통솔 높은 장수가 이끄는 부대는 사기 회복이 빠르다 (+0.03/점, 60 기준).
       const genLead = a._gen ? Math.max(0, (a._gen.lead - 60) * 0.03) : 0;
+      if (a.ammo != null) a.ammo = Math.min(100, a.ammo + (frontSupply ? 25 : 50));   // 수송대가 화살도 나른다
       if (a.supplyDays > 5) a.morale = Math.min(100, a.morale + 2.5 + genLead);
     } else {
       a.supplyDays -= 1;
@@ -948,6 +1009,7 @@ function stepDailyTick(game) {
     if (game.battle && onHomeNode && (a.state === "defend" || a.state === "fortified")) {
       a.supplyDays = Math.min(a.maxSupplyDays, a.supplyDays + 2.5);
       a.morale = Math.min(100, a.morale + 8);
+      if (a.ammo != null) a.ammo = 100;
     }
   }
   game.armies = game.armies.filter((a) => a.alive);
@@ -1036,6 +1098,7 @@ function applyOrder(game, playerId, order) {
     case "stance": return orderStance(game, playerId, order);
     case "formation": return orderFormation(game, playerId, order);
     // 계략
+    case "valor": return valorMod.applyValor(game, playerId, order, empireMod.releaseGeneral);
     case "stratagem": return stratMod.applyStratagem(game, playerId, order);
     // 외교
     case "diplo:propose": return diploMod.propose(game, playerId, order.toId, order);
@@ -1139,7 +1202,7 @@ function orderSplit(game, playerId, { armyId, fraction }) {
   a.strength -= splitStr; a.maxStrength -= splitStr;
   const id = "a" + Math.random().toString(36).slice(2, 7);
   const b = makeArmy({ id, ownerId: a.ownerId, x: a.x, y: a.y, strength: splitStr, type: a.type, name: a.name + "·분견" });
-  b.morale = a.morale; b.training = a.training; b.supplyDays = a.supplyDays; b.fatigue = a.fatigue;
+  b.ammo = a.ammo; b.morale = a.morale; b.training = a.training; b.supplyDays = a.supplyDays; b.fatigue = a.fatigue;
   game.armies.push(b);
 }
 function orderMerge(game, playerId, { armyId, intoId }) {
@@ -1147,8 +1210,10 @@ function orderMerge(game, playerId, { armyId, intoId }) {
   const b = ownArmy(game, playerId, intoId);
   if (!a || !b || a === b) return;
   if (Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) > 1) return;
+  if (a.type !== b.type) return { ok: false, msg: "같은 병종끼리만 합칠 수 있습니다" };
   const tot = a.strength + b.strength;
   if (tot <= 0) return;
+  if (a.ammo != null && b.ammo != null) b.ammo = (a.ammo * a.strength + b.ammo * b.strength) / tot;
   b.morale = (a.morale * a.strength + b.morale * b.strength) / tot;
   b.fatigue = (a.fatigue * a.strength + b.fatigue * b.strength) / tot;
   b.training = (a.training * a.strength + b.training * b.strength) / tot;
@@ -1558,6 +1623,8 @@ function buildView(game, playerId, includeTiles) {
     mode: game.mode,
     youEliminated: !!game.eliminated[playerId],
     events: game.events.slice(-30),
+    forces: valorMod.forcesView(game, playerId),
+    report: valorMod.reportView(game, playerId),
   };
 }
 
@@ -1582,6 +1649,11 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       trail: a.trail ? a.trail.slice(0, 14) : [],
       moveProgress: +a.moveProgress.toFixed(2),
       inCombat,
+      shot: rangedMod.firing(game, a),
+      charging: valorMod.isCharging(game, a),
+      chargeAt: a._chargeAt || 0, duelAt: a._duelAt || 0,
+      ammo: rangedMod.isRanged(a) ? Math.round(a.ammo == null ? 100 : a.ammo) : undefined,
+      range: rangedMod.isRanged(a) ? rangedMod.rangeOf(game, a) : undefined,
       general: a.generalName || null,
       gen: a._gen || null,
       // 계략 재사용까지 남은 일수 (0 = 즉시 사용 가능).
@@ -1612,6 +1684,8 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
     trail: a.trail ? a.trail.slice(0, 6) : [],
     moveProgress: +a.moveProgress.toFixed(2),
     inCombat,
+    charging: valorMod.isCharging(game, a),
+    shot: rangedMod.firing(game, a),
     general: a.generalName || null,
   };
 }
@@ -1681,7 +1755,7 @@ const KEYFRAME_MS = 60 * 1000;
 // 항상 실어 보내는 값들. 전부 스칼라라 크기가 무시할 수준이다.
 const ALWAYS_KEYS = ["you", "day", "simTime", "speed", "won", "youEliminated"];
 // 통째로 비교해서 바뀌었을 때만 보내는 섹션.
-const SECTION_KEYS = ["factions", "supplyNodes", "spies", "weather", "season", "ambushes"];
+const SECTION_KEYS = ["factions", "supplyNodes", "spies", "weather", "season", "ambushes", "forces", "report"];
 
 // 구조 비교. 참조가 같거나 내용이 같으면 true. 새로 만든 객체를 비교하므로
 // 할당 없이 재귀 비교하는 편이 JSON.stringify 보다 싸다.

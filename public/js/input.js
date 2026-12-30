@@ -98,6 +98,11 @@ window.addEventListener("blur", () => {
   leftDown = null; panDrag = null; state.dragBox = null;
 });
 
+// 화면에 실제로 보이는 부대 위치 (3D 는 겹친 대열을 밀어내 그린다).
+function xy(p) { return { x: p.x, y: p.y }; }
+function posOf(a) { return (state.use3D && state.armyRenderPos && state.armyRenderPos(a.id)) || a; }
+function distTo(a, tile) { const p = posOf(a); return Math.hypot(p.x - tile.x, p.y - tile.y); }
+
 // 표식(병력 라벨) 위를 눌렀는가 — 눈에 보이는 것을 누르면 그것이 잡혀야 한다.
 function labelAt(sx, sy, filter) {
   const rects = state.labelRects || [];
@@ -114,7 +119,7 @@ canvas.addEventListener("dblclick", (e) => {
   if (labelAt(e.clientX, e.clientY, (r) => r.ownerId === state.you)) return;
   const tile = state.screenToTile(e.clientX, e.clientY);
   const own = state.gameView && state.gameView.armies.some((a) =>
-    a.ownerId === state.you && Math.hypot(a.x - tile.x, a.y - tile.y) <= (a.footprint || 1) + 0.9);
+    a.ownerId === state.you && distTo(a, tile) <= (a.footprint || 1) + 0.9);
   if (own) return;
   issueGroupMoveOrAttack(tile, false);
 });
@@ -122,7 +127,7 @@ canvas.addEventListener("dblclick", (e) => {
 canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
   const before = state.screenToTile(e.clientX, e.clientY);
-  state.camera.zoom = Math.max(6, Math.min(96,state.camera.zoom * (e.deltaY < 0 ? 1.12 : 0.9)));
+  state.camera.zoom = Math.max(6, Math.min(state.use3D ? 420 : 96, state.camera.zoom * (e.deltaY < 0 ? 1.12 : 0.9)));
   const after = state.screenToTile(e.clientX, e.clientY);
   state.camera.x += before.x - after.x;
   state.camera.y += before.y - after.y;
@@ -152,7 +157,7 @@ function finishBoxSelect() {
   const picked = [];
   for (const a of state.gameView.armies) {
     if (a.ownerId !== state.you) continue;
-    const s = state.tileToScreen(a.x, a.y);
+    const ap = posOf(a), s = state.tileToScreen(ap.x, ap.y);
     if (s.x >= b.x0 - 4 && s.x <= b.x1 + 4 && s.y >= b.y0 - 4 && s.y <= b.y1 + 4) picked.push(a.id);
   }
   if (picked.length === 0) {
@@ -175,7 +180,7 @@ function handleContextOrder(sx, sy) {
   if (!state.gameView) return;
   const lab = labelAt(sx, sy, (r) => r.ownerId !== state.you);
   const foe = lab && state.gameView.armies.find((a) => a.id === lab.id);
-  const tile = foe ? { x: foe.x, y: foe.y } : state.screenToTile(sx, sy);
+  const tile = foe ? { ...xy(posOf(foe)) } : state.screenToTile(sx, sy);
   issueGroupMoveOrAttack(tile, true);
 }
 
@@ -189,7 +194,7 @@ function issueGroupMoveOrAttack(tile, allowAttack) {
   if (allowAttack) {
     for (const a of v.armies) {
       if (a.ownerId === state.you) continue;
-      const d = Math.hypot(a.x - tile.x, a.y - tile.y);
+      const d = distTo(a, tile);
       const hit = Math.max(2.0, (a.footprint || 1) + 0.9);
       if (d <= hit && d < bestD) { bestD = d; bestA = a; }
     }
@@ -286,7 +291,7 @@ canvas.addEventListener("touchmove", (e) => {
     const cx = (arr[0].x + arr[1].x) / 2;
     const cy = (arr[0].y + arr[1].y) / 2;
     const before = state.screenToTile(cx, cy);
-    state.camera.zoom = Math.max(6, Math.min(96,pinchStartZoom * ratio));
+    state.camera.zoom = Math.max(6, Math.min(state.use3D ? 420 : 96, pinchStartZoom * ratio));
     const after = state.screenToTile(cx, cy);
     state.camera.x += before.x - after.x;
     state.camera.y += before.y - after.y;
@@ -334,7 +339,7 @@ function handleClick(sx, sy) {
   if (state.pendingOrder) {
     const lab = labelAt(sx, sy, (r) => r.ownerId !== state.you);
     const foe = lab && state.gameView.armies.find((a) => a.id === lab.id);
-    if (foe) tile = { x: foe.x, y: foe.y };
+    if (foe) tile = xy(posOf(foe));
   } else {
     const lab = labelAt(sx, sy, (r) => r.ownerId === state.you);
     const same = lab ? state.gameView.armies.filter((a) => a.ownerId === state.you && labelAt(sx, sy, (r) => r.id === a.id)) : [];
@@ -393,7 +398,7 @@ function handleClick(sx, sy) {
         let best = null, bestD = Infinity;
         for (const a of state.gameView.armies) {
           if (a.ownerId === state.you) continue;
-          const d = Math.hypot(a.x - tile.x, a.y - tile.y);
+          const d = distTo(a, tile);
           const hit = Math.max(2.0, (a.footprint || 1) + 0.9);
           if (d <= hit && d < bestD) { bestD = d; best = a; }
         }
@@ -448,7 +453,7 @@ function handleClick(sx, sy) {
   const minHitR = state.camera.zoom < 18 ? 2.6 : 2.0;
   const candidates = [];
   for (const a of own) {
-    const d = Math.hypot(a.x - tile.x, a.y - tile.y);
+    const d = distTo(a, tile);
     const fp = a.footprint || 1;
     const hit = Math.max(minHitR, fp + 0.9);
     if (d <= hit) candidates.push({ a, d });
@@ -513,7 +518,7 @@ function showStackPicker(sx, sy, armies) {
   el.style.left = px + "px";
   el.style.top = py + "px";
   el.style.display = "block";
-  const labelType = (t) => ({ infantry: "보병", cavalry: "기병" })[t] || t;
+  const labelType = (t) => ({ infantry: "보병", cavalry: "기병", archer: "궁병", crossbow: "노병" })[t] || t;
   const polTag = (p) => {
     const k = p?.kind || "manual";
     return ({ manual: "직접", guard: "수비", expand: "평정", conquer: "공격",

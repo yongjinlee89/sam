@@ -1,0 +1,130 @@
+"use strict";
+
+// === 원거리 병종 (궁병·노병) ==================================================
+// 백병전(combat.js)과 별개로, 사거리 안의 적에게 매 틱 일방적으로 피해를 준다.
+//  - 궁병: 멀리 곡사. 고지에 서면 더 멀리 나간다. 갑주 두른 정예엔 약하다.
+//  - 노병(쇠뇌): 짧지만 강하게 직사. 돌격해 오는 기병의 천적.
+// 공통 약점: 붙잡히면 약하다(combat.js 병종 상성). 화살이 떨어지면 못 쏜다.
+// 행군 중에는 쏘지 못하고, 공격 명령 중에는 사거리에 들면 멈춰 서서 쏜다.
+
+const { tileAt } = require("./map");
+const weatherMod = require("./weather");
+const battleMod = require("./battle");
+
+const RANGED = {
+  archer:   { name: "궁병", range: 7.0, rate: 0.00062, vs: { infantry: 1.0, cavalry: 1.05, archer: 1.15, crossbow: 1.1 }, arc: 1 },
+  crossbow: { name: "노병", range: 5.0, rate: 0.00074, vs: { infantry: 1.1, cavalry: 1.7, archer: 1.15, crossbow: 1.0 }, arc: 0 },
+};
+const isRanged = (a) => !!RANGED[a.type];
+
+// 시위와 화살은 날씨를 탄다.
+const WEATHER_MUL = { rain: 0.55, storm: 0.2, wind: 0.7, fog: 0.7, snow: 0.8 };
+const AMMO_PER_SEC = 0.75;           // 화살통 100% ≈ 연속 사격 2.2일
+const RETARGET_SEC = 1;
+
+function rangeOf(game, a) {
+  const def = RANGED[a.type];
+  if (!def) return 0;
+  const id = tileAt(game.map, a.x, a.y)?.id;
+  const high = id === "hill" ? 1.2 : id === "mountain" ? 1.6 : 0;
+  return def.range + (def.arc ? high : high * 0.5);
+}
+
+// 봉우리가 사이를 가로막으면 쏠 수 없다.
+function blocked(map, a, b) {
+  const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+  for (let i = 1; i < n; i++) {
+    const x = Math.round(a.x + (b.x - a.x) * i / n), y = Math.round(a.y + (b.y - a.y) * i / n);
+    if (map.tiles[y * map.width + x] === "peak") return true;
+  }
+  return false;
+}
+
+function inMelee(game, a) { return a._lastCombatT != null && game.simTime - a._lastCombatT < 1.5; }
+
+function canShoot(game, a) {
+  if (!isRanged(a) || !a.alive || inMelee(game, a)) return false;
+  if ((a.ammo == null ? 100 : a.ammo) < 1) return false;
+  return a.state === "defend" || a.state === "fortified" || a.state === "attack" || a.state === "skirmish";
+}
+
+function pickTarget(game, a, armies) {
+  const R = rangeOf(game, a);
+  let best = null, bestScore = -Infinity;
+  for (const b of armies) {
+    if (!b.alive || Math.abs(b.x - a.x) > R || Math.abs(b.y - a.y) > R) continue;
+    if (!game.isHostile(a.ownerId, b.ownerId)) continue;
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    if (d > R || battleMod.isConcealed(game, b, a.ownerId) || blocked(game.map, a, b)) continue;
+    // 가까운 적 우선, 상성 좋은 적 가산, 아군과 뒤엉킨 적은 피한다.
+    let s = -d + (RANGED[a.type].vs[b.type] || 1) * 2;
+    if (inMelee(game, b)) s -= 3;
+    if (a._shotAt === b.id) s += 1;
+    if (a.target && a.target.x === b.x && a.target.y === b.y) s += 3;
+    if (s > bestScore) { bestScore = s; best = b; }
+  }
+  return best;
+}
+
+// hooks: { applyDamage(unit, raw) → 실제 손실, pushEvent(game, ownerId, text), stepFacing(a, dt) }
+function stepRanged(game, dt, hooks) {
+  const shooters = game.armies.filter((a) => canShoot(game, a));
+  if (!shooters.length) return;
+  const byId = new Map(game.armies.map((a) => [a.id, a]));
+  const wx = WEATHER_MUL[weatherMod.current(game).id] || 1;
+  for (const a of shooters) {
+    if (!a.alive) continue;
+    let t = byId.get(a._shotAt);
+    if (!t || !t.alive || game.simTime - (a._retargetT || -99) >= RETARGET_SEC) {
+      a._retargetT = game.simTime;
+      t = pickTarget(game, a, game.armies);
+      a._shotAt = t ? t.id : null;
+    }
+    if (!t) continue;
+    const def = RANGED[a.type];
+    if (a.ammo == null) a.ammo = 100;
+    const use = Math.min(dt, a.ammo / AMMO_PER_SEC);
+    a.ammo = Math.max(0, a.ammo - AMMO_PER_SEC * dt);
+
+    const tile = tileAt(game.map, t.x, t.y)?.id;
+    const cover = tile === "forest" ? 0.5 : tile === "mountain" || tile === "hill" ? 0.85 : 1;
+    const city = game.cityAt(t.x, t.y);
+    const walls = city && city.ownerId === t.ownerId ? 0.4 : 1;
+    const fort = 1 - 0.15 * (t.fortLevel || 0);
+    const form = t.formation === "bangwon" ? 0.7 : t.formation === "jangsa" ? 0.85 : t.formation === "eorin" ? 1.1 : 1;
+    const far = 1 - 0.35 * Math.min(1, Math.hypot(t.x - a.x, t.y - a.y) / rangeOf(game, a));
+    const skill = (0.7 + a.training / 100 * 0.55) * (0.6 + a.morale / 100 * 0.5) * (1 - a.fatigue / 100 * 0.35)
+      * (a._gen ? Math.max(0.85, 1 + (a._gen.lead - 60) * 0.004) : 1);
+    // 한 번에 쏠 수 있는 인원에는 한계가 있다 — 대군일수록 효율 체감.
+    const men = Math.min(a.strength, 900 + a.strength * 0.7);
+    const raw = men * def.rate * (game.combatRateMul || 1) * (def.vs[t.type] || 1) * wx * cover * walls * fort * form
+      * far * skill * (inMelee(game, t) ? 0.55 : 1) * use;
+    const loss = hooks.applyDamage(t, Math.min(raw, t.strength * 0.5));
+    t.morale = Math.max(0, t.morale - (loss / Math.max(1, t.strength)) * 55);
+    a._fireT = game.simTime;
+    a._shotX = t.x; a._shotY = t.y;
+    if (!t._underFireT || game.simTime - t._underFireT > 45) {
+      hooks.pushEvent(game, t.ownerId, `${t.name} 화살 세례를 받고 있다!`);
+      hooks.pushEvent(game, a.ownerId, `${a.name} 사격 개시 — ${def.name}`);
+    }
+    t._underFireT = game.simTime;
+    if (a.ammo < 1) hooks.pushEvent(game, a.ownerId, `${a.name} 화살이 바닥났다! 보급선에 두면 다시 채운다`);
+
+    a._threatX = t.x; a._threatY = t.y; a._threatT = game.simTime;
+    hooks.stepFacing(a, dt);
+
+    const ea = game.empires[a.ownerId], et = game.empires[t.ownerId];
+    if (ea && ea.stats) ea.stats.kills += loss;
+    if (loss) require("./valor").stat(game, a.ownerId, "arrows", loss);
+    if (et && et.stats) et.stats.losses += loss;
+  }
+}
+
+// 공격 명령 중 사거리에 든 원거리 부대는 전진을 멈추고 쏜다.
+function holdsPosition(game, a) {
+  return isRanged(a) && a.state === "attack" && a._fireT != null && game.simTime - a._fireT < 1.2 && a.ammo >= 1;
+}
+
+const firing = (game, a) => (a._fireT != null && game.simTime - a._fireT < 2.5 ? [a._shotX, a._shotY] : null);
+
+module.exports = { RANGED, isRanged, rangeOf, stepRanged, holdsPosition, firing };

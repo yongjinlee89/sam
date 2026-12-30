@@ -628,7 +628,7 @@ console.log("\n=== 전투 모드 ===");
     { id: "p1", name: "조조", color: "#d94a3a", isBot: false }, { id: "p2", name: "원소", color: "#3a78d9", isBot: false }] });
   const g = mk();
   check("본영 2 + 촌락 3", g.cities.filter((c) => c.isCapital).length === 2 && g.cities.length === 5);
-  check("양측 6부대씩", ["p1", "p2"].every((id) => g.armies.filter((a) => a.ownerId === id).length === 6));
+  check("양측 편제 동일", ["p1", "p2"].every((id) => g.armies.filter((a) => a.ownerId === id).length === battleMod.ROSTER.length));
   check("내정·외교 명령 차단", applyOrder(g, "p1", { type: "empire:tax", rate: 1 }).ok === false);
 
   // 산을 오르지 않고도 본영·촌락이 모두 이어져야 한다 (협곡/관도가 실제로 뚫려 있는가).
@@ -656,6 +656,50 @@ console.log("\n=== 전투 모드 ===");
   check("숲 속 부대는 5칸 밖에서 안 보인다", battleMod.isConcealed(g, foe, "p1") === true);
   eye.x = wood.x + 2;
   check("2칸까지 다가가면 드러난다", battleMod.isConcealed(g, foe, "p1") === false);
+
+  // 무용: 돌격 대기시간, 고무 사기, 일기토 승패, 연쇄 패주.
+  {
+    const q = mk(), spot = quietSpot(q); q.armies.length = 0;
+    const A = placeArmy(q, "p1", spot.x, spot.y, { id: "v1", strength: 2000, state: "defend" });
+    const A2 = placeArmy(q, "p1", spot.x, spot.y + 2, { id: "v2", strength: 2000, state: "defend" });
+    const B = placeArmy(q, "p2", spot.x + 4, spot.y, { id: "v3", strength: 2000, state: "defend" });
+    const go = (o) => applyOrder(q, "p1", Object.assign({ type: "valor", armyId: "v1" }, o));
+    A.morale = A2.morale = B.morale = 60;
+    check("돌격 발동 후 대기시간", go({ kind: "charge" }).ok === true && go({ kind: "charge" }).ok === false);
+    check("고무가 주변 아군 사기를 올린다", go({ kind: "rally" }).ok && A2.morale > 60 && go({ kind: "rally" }).ok === false, String(A2.morale));
+    check("장수 없이는 일기토 불가", go({ kind: "duel" }).ok === false);
+    A._gen = { war: 95, lead: 80, int: 50 }; A.generalName = "관우"; B._gen = { war: 90, lead: 70, int: 50 }; B.generalName = "안량";
+    A.morale = B.morale = 60;
+    const r = go({ kind: "duel" });
+    check("일기토는 승패를 가른다", r.ok && (A.morale > 60) !== (B.morale > 60), `${A.morale}/${B.morale}`);
+    check("남의 부대로는 명령 불가", applyOrder(q, "p1", { type: "valor", armyId: "v3", kind: "charge" }).ok === false);
+  }
+
+  // 원거리: 사거리 안에서만 일방 피해, 화살 소모, 붙잡히면 사격 중지, 전열 접촉 시 정지.
+  {
+    const mkDuel = (type, gap, foeState) => {
+      const q = mk(), spot = quietSpot(q);
+      q.armies.length = 0; q.weather = { kind: "clear", daysLeft: 30 };
+      for (let dy = -9; dy <= 9; dy++) for (let dx = -9; dx <= 9; dx++) {
+        const px = spot.x + dx, py = spot.y + dy;
+        if (px >= 0 && py >= 0 && px < 160 && py < 100) q.map.tiles[py * 160 + px] = "plain";
+      }
+      const A = placeArmy(q, "p1", spot.x, spot.y, { id: "s1", strength: 2000, state: "defend" });
+      A.type = type; A.ammo = 100;
+      const sx = spot.x + gap < 158 ? 1 : -1;
+      const B = placeArmy(q, "p2", spot.x + sx * gap, spot.y, { id: "s2", strength: 2000, state: foeState || "defend" });
+      return { q, A, B };
+    };
+    let d = mkDuel("archer", 6); for (let i = 0; i < 60; i++) d.q.tick(200);
+    const bow6 = 2000 - d.B.strength;
+    check("궁병은 6칸 밖을 일방적으로 때린다", bow6 > 0 && d.A.strength === 2000 && d.A.ammo < 100, `적 -${bow6}, 화살 ${d.A.ammo.toFixed(0)}`);
+    d = mkDuel("crossbow", 6); for (let i = 0; i < 60; i++) d.q.tick(200);
+    check("노병은 6칸에 닿지 않는다", d.B.strength === 2000);
+    d = mkDuel("archer", 6); d.A.ammo = 0; for (let i = 0; i < 20; i++) d.q.tick(100);
+    check("화살이 없으면 못 쏜다", d.B.strength === 2000, String(d.B.strength));
+    d = mkDuel("archer", 2, "attack"); for (let i = 0; i < 60; i++) d.q.tick(200);
+    check("붙잡힌 궁병은 보병에게 진다", 2000 - d.A.strength > 2000 - d.B.strength, `궁 ${d.A.strength} / 보 ${d.B.strength}`);
+  }
 
   const g2 = mk();
   for (const a of g2.armies) if (a.ownerId === "p2") { a.alive = false; a.strength = 0; }

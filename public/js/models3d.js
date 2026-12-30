@@ -55,12 +55,14 @@ function merge(parts) {
 }
 
 // --- 기본 도형 도우미 ---------------------------------------------------------
+let SEG = 1;      // 1 보다 작으면 같은 모델을 적은 면으로 빚는다 (중간 거리용)
+const sg = (n, min) => Math.max(min, Math.round(n * SEG));
 function cyl(rt, rb, h, seg, x, y, z, open) {
-  const g = new THREE.CylinderGeometry(rt, rb, h, seg, 1, !!open);
+  const g = new THREE.CylinderGeometry(rt, rb, h, sg(seg, 3), 1, !!open);
   g.translate(x, y, z); return g;
 }
 function ell(rx, ry, rz, x, y, z, ws, hs, thetaLen) {
-  const g = new THREE.SphereGeometry(1, ws || 10, hs || 8, 0, Math.PI * 2, 0, thetaLen || Math.PI);
+  const g = new THREE.SphereGeometry(1, sg(ws || 10, 4), sg(hs || 8, 3), 0, Math.PI * 2, 0, thetaLen || Math.PI);
   g.scale(rx, ry, rz); g.translate(x, y, z); return g;
 }
 function bx(w, h, d, x, y, z) {
@@ -69,7 +71,7 @@ function bx(w, h, d, x, y, z) {
 // 두 점을 잇는 원통 (팔·다리·창대).
 function limb(a, b, ra, rb, seg) {
   const d = b.clone().sub(a), L = d.length();
-  const g = new THREE.CylinderGeometry(rb, ra, L, seg || 7);
+  const g = new THREE.CylinderGeometry(rb, ra, L, sg(seg || 7, 3));
   g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(V(0, 1, 0), d.normalize()));
   g.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
   return g;
@@ -161,6 +163,53 @@ function infantryGeo() {
   return merge(P);
 }
 
+// --- 궁병·노병: 방패와 창 대신 활/쇠뇌, 등에 화살통 ----------------------------
+function missileGeo(crossbow) {
+  const P = upperBody(0, crossbow ? 0x7d8084 : 0x6d5236);
+  for (const s of [-1, 1]) {
+    const o = (c, e) => Object.assign({ c, j: s < 0 ? 1 : 2, py: 0.44 }, e);
+    P.push([limb(V(0, 0.45, s * 0.052), V(0.012, 0.24, s * 0.06), 0.052, 0.042), o(TROUSER)]);
+    P.push([limb(V(0.012, 0.25, s * 0.06), V(-0.004, 0.06, s * 0.062), 0.041, 0.032), o(CLOTH, { t: 0.6 })]);
+    P.push([ell(0.07, 0.032, 0.036, 0.024, 0.03, s * 0.062, 8, 5), o(BLACK)]);
+  }
+  const L = (c, e) => Object.assign({ c, j: 11, py: 0.76 }, e), R = (c, e) => Object.assign({ c, j: 12, py: 0.76 }, e);
+  P.push([limb(V(0, 0.755, -0.14), V(0.17, 0.75, -0.11), 0.036, 0.03), L(CLOTH, { t: 1 })]);
+  P.push([limb(V(0.17, 0.75, -0.11), V(0.33, 0.755, -0.05), 0.03, 0.025), L(LEATHER)]);
+  P.push([ell(0.026, 0.026, 0.026, 0.34, 0.755, -0.045, 6, 5), L(SKIN)]);
+  P.push([limb(V(0, 0.755, 0.14), V(-0.06, 0.75, 0.2), 0.036, 0.032), R(CLOTH, { t: 1 })]);
+  P.push([limb(V(-0.06, 0.75, 0.2), V(0.05, 0.765, 0.02), 0.03, 0.025), R(LEATHER)]);
+  P.push([ell(0.026, 0.026, 0.026, 0.06, 0.765, 0.0, 6, 5), R(SKIN)]);
+  if (crossbow) {
+    P.push([bx(0.46, 0.03, 0.035, 0.24, 0.765, -0.02), L(WOOD)]);
+    P.push([bx(0.05, 0.07, 0.03, 0.1, 0.73, -0.02), L(0xb08d3c, { m: 0.9 })]);
+    for (const s of [-1, 1]) {
+      P.push([limb(V(0.44, 0.77, -0.02), V(0.36, 0.77, -0.02 + s * 0.24), 0.014, 0.008, 5), L(WOOD)]);
+      P.push([limb(V(0.36, 0.77, -0.02 + s * 0.24), V(0.16, 0.77, -0.02), 0.003, 0.003, 3), L(0xe8e0cc)]);
+    }
+  } else {
+    let prev = null;                                    // 반곡궁의 휜 몸
+    for (let i = 0; i <= 8; i++) {
+      const t = i / 4 - 1, p = V(0.36 - 0.13 * t * t + (Math.abs(t) > 0.9 ? 0.03 : 0), 0.755 + t * 0.4, -0.045);
+      if (prev) P.push([limb(prev, p, 0.012, 0.012, 5), L(WOOD)]);
+      prev = p;
+    }
+    P.push([limb(V(0.26, 0.36, -0.045), V(0.26, 1.15, -0.045), 0.003, 0.003, 3), L(0xe8e0cc)]);
+  }
+  // 화살통과 깃
+  P.push([limb(V(-0.13, 0.52, 0.06), V(-0.17, 0.84, -0.05), 0.04, 0.046, 8), { c: LEATHER, t: 0.3 }]);
+  for (let i = 0; i < 5; i++) P.push([limb(V(-0.165 + (i % 2) * 0.02, 0.83, -0.05 + i * 0.012), V(-0.18 + (i % 2) * 0.025, 0.93, -0.085 + i * 0.016), 0.006, 0.011, 4), { c: 0xe6dcc4 }]);
+  P.push([limb(V(0.06, 0.53, -0.125), V(-0.17, 0.36, -0.15), 0.012, 0.01, 6), { c: BLACK, m: 0.2 }]);
+  return merge(P);
+}
+function missileLow(crossbow) {
+  return merge([
+    [cyl(0.1, 0.15, 0.42, 5, 0, 0.36, 0), { c: CLOTH, t: 1 }],
+    [cyl(0.12, 0.11, 0.3, 5, 0, 0.66, 0), { c: LEATHER, t: 0.4 }],
+    [cyl(0.03, 0.08, 0.2, 5, 0, 0.92, 0), { c: IRON, m: 0.7 }],
+    [crossbow ? bx(0.3, 0.03, 0.4, 0.28, 0.76, 0) : bx(0.03, 0.75, 0.03, 0.3, 0.75, -0.05), { c: WOOD, j: 11, py: 0.76 }],
+  ]);
+}
+
 // --- 기병 ---------------------------------------------------------------------
 function cavalryGeo() {
   const P = [];
@@ -226,12 +275,44 @@ function cavalryGeo() {
 }
 
 // --- 원경용 저폴리 (같은 속성, 같은 셰이더) -------------------------------------
+// --- 초소형: 한 명이 화면에서 몇 픽셀일 때. 1만 명을 그려도 가볍다 (20면 안팎) ----
+function spike(w, h, d, x, y, z) {         // 밑면 없는 사각뿔대 대신 쓰는 사각뿔
+  const g = new THREE.ConeGeometry(0.7071, h, 4, 1, true).rotateY(Math.PI / 4);
+  g.scale(w, 1, d); g.translate(x, y + h / 2, z); return g;
+}
+function mini(type) {
+  if (type === "cavalry") return merge([
+    [spike(0.95, 0.75, 0.3, 0, 0.12, 0), { c: 0xffffff, coat: 1 }],
+    [spike(0.16, 0.45, 0.14, 0.46, 0.62, 0), { c: 0xffffff, coat: 1 }],
+    [spike(0.3, 0.8, 0.36, -0.02, 0.68, 0), { c: CLOTH, t: 1 }],
+    [spike(0.14, 0.2, 0.16, 0, 1.2, 0), { c: IRON, m: 0.6 }],
+    [spike(0.05, 1.35, 0.05, 0.1, 0.55, 0.2), { c: WOOD, j: 10, py: 1.1 }],
+  ]);
+  const P = [
+    [spike(0.34, 0.95, 0.4, 0, 0, 0), { c: CLOTH, t: 1 }],
+    [spike(0.2, 0.26, 0.22, 0, 0.78, 0), { c: IRON, m: 0.6 }],
+  ];
+  if (type === "infantry") {
+    P.push([spike(0.07, 0.55, 0.3, 0.15, 0.25, -0.08), { c: 0xb09a80, t: 0.88 }]);
+    P.push([spike(0.05, 1.5, 0.05, 0.12, 0, 0.18), { c: WOOD, j: 4, py: 0.76 }]);
+  } else P.push([spike(0.05, 0.75, type === "archer" ? 0.05 : 0.4, 0.24, 0.35, -0.05), { c: WOOD, j: 11, py: 0.76 }]);
+  return merge(P);
+}
+// 대열 사이사이에 꽂힌 작은 부대기
+function pennantGeo() {
+  return merge([
+    [cyl(0.02, 0.03, 3.0, 4, 0, 1.5, 0), { c: WOOD }],
+    [bx(0.02, 0.95, 0.62, 0, 2.45, 0.33), { c: 0xffffff, t: 1 }],
+    [bx(0.026, 0.1, 0.62, 0, 2.93, 0.33), { c: 0xe2c065 }],
+  ]);
+}
+
 function infantryLow() {
   return merge([
-    [cyl(0.1, 0.15, 0.42, 5, 0, 0.36, 0), { c: CLOTH, t: 1 }],
-    [cyl(0.13, 0.11, 0.3, 5, 0, 0.66, 0), { c: IRON, m: 0.6, t: 0.25 }],
+    [cyl(0.09, 0.13, 0.42, 5, 0, 0.36, 0), { c: 0x8a7a6c, t: 0.9 }],
+    [cyl(0.12, 0.1, 0.3, 5, 0, 0.66, 0), { c: 0x6a6460, m: 0.4, t: 0.35 }],
     [cyl(0.03, 0.08, 0.2, 5, 0, 0.92, 0), { c: IRON, m: 0.7 }],
-    [bx(0.03, 0.44, 0.25, 0.17, 0.53, -0.1), { c: 0xe0d6c4, t: 0.95 }],
+    [bx(0.03, 0.4, 0.22, 0.17, 0.53, -0.1), { c: 0x9c8468, t: 0.85 }],
     [bx(0.022, 1.45, 0.022, 0.12, 0.75, 0.17), { c: WOOD, j: 4, py: 0.76 }],
   ]);
 }
@@ -251,30 +332,42 @@ function cavalryLow() {
 const uTime = { value: 0 };
 const VERT_DECL = `
 attribute vec3 aCol; attribute vec4 aMat; attribute vec2 aPiv;
-uniform float uTime, uMarch, uFight; uniform vec3 uTint;
+uniform float uTime, uMarch, uFight, uPhase, uShoot, uExt, uCav, uH; uniform vec2 uFoe; uniform vec3 uTint;
 varying vec3 vCol; varying float vMetal;
 float sHash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 `;
 const VERT_POSE = `
 float iH = 0.5;
 #ifdef USE_INSTANCING
-  iH = sHash(floor(instanceMatrix[3].xz * 32.0));
+  // 개인차(0~1)는 키 차이에 실려 온다 — 움직여도, 모델 단계가 바뀌어도 그대로다.
+  iH = clamp((length(instanceMatrix[0].xyz) / uH - 0.92) / 0.16, 0.0, 1.0);
 #endif
 float jn = aMat.w;
-float ph = uTime * (jn > 4.5 && jn < 9.5 ? 9.0 : 7.0) + iH * 1.4;
+float ph = uPhase + iH * 1.4;   // 실제 이동 거리로 도는 걸음 위상 — 발이 미끄러지지 않는다
 float ft = uTime * (3.2 + iH * 2.0) + iH * 6.283;
-float hit = pow(max(0.0, sin(ft)), 3.0) * uFight;
+// 앞줄(적 쪽)은 창을 내지르고, 뒷줄은 창을 세운 채 밀며 기다린다.
+float front = 1.0;
+#ifdef USE_INSTANCING
+  front = smoothstep(-0.25, 0.75, dot(instanceMatrix[3].xz, uFoe) / uExt);
+#endif
+float act = uFight * front;
+float hit = pow(max(0.0, sin(ft)), 3.0) * act;
+// 활: 1.7초 주기로 당겼다(0→1) 놓는다. 대열이 거의 함께 쏜다.
+float dr = fract(uTime / 1.7 + iH * 0.16);
+float drawn = smoothstep(0.1, 0.62, dr) * (1.0 - smoothstep(0.70, 0.74, dr)) * uShoot;
 float ja = 0.0;
 if (jn > 0.5 && jn < 1.5) ja = sin(ph) * 0.55 * uMarch - 0.22 * uFight;
 else if (jn < 2.5 && jn > 1.5) ja = -sin(ph) * 0.55 * uMarch + 0.3 * uFight;
 else if (jn < 3.5 && jn > 2.5) ja = -sin(ph) * 0.10 * uMarch + 0.12 * uFight;
-else if (jn < 4.5 && jn > 3.5) ja = sin(ph) * 0.06 * uMarch - (1.15 + 0.2 * hit) * uFight;
+else if (jn < 4.5 && jn > 3.5) ja = sin(ph) * 0.06 * uMarch - (1.15 + 0.2 * hit) * act;
 else if (jn < 5.5 && jn > 4.5) ja = sin(ph) * 0.62 * uMarch + hit * 0.5;
 else if (jn < 6.5 && jn > 5.5) ja = sin(ph + 0.9) * 0.62 * uMarch + hit * 0.35;
 else if (jn < 7.5 && jn > 6.5) ja = -sin(ph) * 0.55 * uMarch;
 else if (jn < 8.5 && jn > 7.5) ja = -sin(ph + 0.9) * 0.55 * uMarch;
 else if (jn < 9.5 && jn > 8.5) ja = sin(ph + 1.2) * 0.08 * uMarch + sin(uTime * 0.9 + iH * 20.0) * 0.05;
-else if (jn > 9.5) ja = -(0.75 + 0.15 * hit) * uFight;
+else if (jn < 10.5 && jn > 9.5) ja = -(0.75 + 0.15 * hit) * act;
+else if (jn < 11.5 && jn > 10.5) ja = -0.95 * (1.0 - uShoot) + uShoot * 0.22 + sin(ph) * 0.1 * uMarch;
+else if (jn > 11.5) ja = -0.75 * (1.0 - uShoot) + uShoot * 0.12;
 float jc = cos(ja), js = sin(ja);
 mat2 jr = mat2(jc, js, -js, jc);
 `;
@@ -287,8 +380,14 @@ function patchSoldier(shader, u, depth) {
     .replace("#include <begin_vertex>", (depth ? VERT_POSE : "") + `
       #include <begin_vertex>
       transformed.xy = jr * (transformed.xy - aPiv) + aPiv;
-      if ((jn > 3.5 && jn < 4.5) || jn > 9.5) transformed.x += hit * 0.26;
-      transformed.x += hit * 0.07;
+      if ((jn > 3.5 && jn < 4.5) || (jn > 9.5 && jn < 10.5)) transformed.x += hit * 0.26;
+      if (jn > 11.5) transformed.x += (1.0 - drawn) * 0.17 * uShoot;
+      // 파고들었다 물러서는 발놀림
+      transformed.x += hit * 0.12 + sin(uTime * 1.3 + iH * 40.0) * 0.09 * act;
+      transformed.z += sin(uTime * 0.9 + iH * 71.0) * 0.07 * act;
+      // 군마는 앞발을 들고 치받는다
+      if (uCav > 0.5) { float ra = pow(max(0.0, sin(ft * 0.6 + 1.0)), 6.0) * 0.38 * act; float rc = cos(ra), rs = sin(ra);
+        vec2 rp = transformed.xy - vec2(-0.26, 0.05); transformed.xy = vec2(rc * rp.x - rs * rp.y, rs * rp.x + rc * rp.y) + vec2(-0.26, 0.05); }
       transformed.y += abs(sin(ph)) * 0.022 * uMarch;
       ` + (depth ? "" : `
       vec3 coat = iH < 0.3 ? vec3(0.13, 0.055, 0.025) : iH < 0.55 ? vec3(0.05, 0.028, 0.018)
@@ -299,7 +398,8 @@ function patchSoldier(shader, u, depth) {
 }
 function soldierMaterial(colorHex) {
   const tint = new THREE.Color(colorHex);
-  const u = { uTint: { value: tint }, uMarch: { value: 0 }, uFight: { value: 0 } };
+  const u = { uTint: { value: tint }, uMarch: { value: 0 }, uFight: { value: 0 }, uPhase: { value: 0 },
+    uShoot: { value: 0 }, uExt: { value: 1 }, uCav: { value: 0 }, uH: { value: 1 }, uFoe: { value: new THREE.Vector2(1, 0) } };
   const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
   m.onBeforeCompile = (sh) => {
     patchSoldier(sh, u, false);
@@ -366,9 +466,9 @@ function treeMerge(parts) {
   for (const k of ["aCol", "aMat", "aPiv"]) g.deleteAttribute(k);
   return g;
 }
-function pineGeo(detail) {
+function pineGeo(detail, nt) {
   const seg = detail ? 9 : 5, P = [[cyl(0.03, 0.06, 0.6, 5, 0, 0.3, 0), 0x4a3524]];
-  const tiers = detail ? 5 : 2;
+  const tiers = nt || (detail ? 5 : 2);
   for (let i = 0; i < tiers; i++) {
     const t = i / tiers, r = 0.44 * (1 - t * 0.78), h = detail ? 0.5 : 0.95;
     const c = new THREE.ConeGeometry(r, h, seg); c.translate(0, 0.52 + t * 1.25 + h * 0.2, 0);
@@ -391,9 +491,20 @@ function broadGeo() {
   return treeMerge(P);
 }
 
+const GEO = {
+  infantry: [infantryGeo(), infantryLow()], cavalry: [cavalryGeo(), cavalryLow()],
+  archer: [missileGeo(false), missileLow(false)], crossbow: [missileGeo(true), missileLow(true)],
+};
+SEG = 0.45;
+GEO.infantry.push(infantryGeo()); GEO.cavalry.push(cavalryGeo()); GEO.archer.push(missileGeo(false)); GEO.crossbow.push(missileGeo(true));
+SEG = 1;
+for (const t in GEO) GEO[t].push(mini(t));
 window.SAM3D = {
   uTime,
-  INF: infantryGeo(), CAV: cavalryGeo(), INF_LOW: infantryLow(), CAV_LOW: cavalryLow(),
+  unitGeo: (type, near) => (GEO[type] || GEO.infantry)[near ? 0 : 1],
+  // 0 초소형 · 1 저폴리 · 2 중간 · 3 정밀
+  lodGeo: (type, l) => { const g = GEO[type] || GEO.infantry; return g[[3, 1, 2, 0][l]]; },
+  PENNANT: pennantGeo(),
   soldierMaterial, bannerMesh, pineGeo, broadGeo,
 };
 })();

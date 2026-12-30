@@ -104,7 +104,7 @@ button.ghost:hover { background: #1f1812; }
 }
 
 #hud-side {
-  position: absolute; right: 8px; top: 60px; bottom: 60px;
+  position: absolute; right: 8px; top: 60px; max-height: calc(100% - 120px); box-sizing: border-box;
   width: min(280px, 38vw);
   background: rgba(26,20,16,.92);
   border: 1px solid #3a2a1c; border-radius: 8px;
@@ -339,3 +339,19 @@ button.ghost:hover { background: #1f1812; }
 
 #btnVoice.active { background: #6b3f1f; color: #f0d999; }
 #btnVoice.speaking { background: #3f6b3a; color: #d9f0c9; }
+
+/* === 전투 모드: 전술 명령 · 전세 막대 · 전과 ============================== */
+.ord-row button[data-valor] { font-size: 11px; white-space: nowrap; background: linear-gradient(#6d3320, #4a2015); }
+.ord-row button[data-valor].disabled { opacity: .45; }
+.ord-row kbd { font: inherit; font-size: 9px; opacity: .65; border: 1px solid currentColor; border-radius: 3px; padding: 0 3px; }
+#forceBar {
+  position: absolute; top: 58px; left: 50%; transform: translateX(-50%); z-index: 9; pointer-events: none;
+  display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; color: #f0e2c4;
+  text-shadow: 0 1px 3px #000; white-space: nowrap;
+}
+#forceBar.hidden { display: none; }
+#forceBar .fb-track { width: min(280px, 30vw); height: 9px; border-radius: 5px; overflow: hidden; border: 1px solid rgba(233,199,121,.7); background: #3d6fc4; }
+#forceBar .fb-track i { display: block; height: 100%; width: 50%; background: #d4483a; transition: width .5s; }
+#winReport { display: grid; grid-template-columns: auto auto; gap: 5px 22px; margin: 6px 0 16px; font-size: 14px; color: #d9c79e; }
+#winReport.hidden { display: none; }
+#winReport b { color: #f3d58c; text-align: right; }
