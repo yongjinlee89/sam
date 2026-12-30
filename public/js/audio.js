@@ -257,7 +257,7 @@ function battleState() {
     if ((e.seq || 0) <= seq || said > 2) continue; const t = String(e.text || "");
     if (e.fx && e.fx.kind === "rally") { for (let k = 0; k < 6; k++) E.shot("drum", 0.4 + k * 0.05, 0, E.ctx.currentTime + k * 0.17, 1.1); E.shot("cry", 0.4, 0, E.ctx.currentTime + 1); said++; }
     else if (/붕괴! 후퇴|굶어 와해/.test(t)) { E.shot("wail", 0.4); E.shot("hornLow", 0.3); said++; }
-    else if (/포위당했다|물러설 곳이 없다|급습당했다|매복에 걸렸다/.test(t)) { E.shot("rim", 0.4); E.shot("drum", 0.55, 0, E.ctx.currentTime + 0.1); E.shot("drum", 0.55, 0, E.ctx.currentTime + 0.35); said++; }
+    else if (/포위당했다|물러설 곳이 없다|급습당했다|대혼란|녹각에 걸렸다|군량고가/.test(t)) { E.shot("rim", 0.4); E.shot("drum", 0.55, 0, E.ctx.currentTime + 0.1); E.shot("drum", 0.55, 0, E.ctx.currentTime + 0.35); said++; }
     else if (/전멸/.test(t)) { E.shot("hornLow", 0.4); said++; }
     else if (/함락|점령/.test(t) && !/공략/.test(t)) { E.shot("gong", 0.4); E.shot("cry", 0.4, 0, E.ctx.currentTime + 0.3); said++; }
   }

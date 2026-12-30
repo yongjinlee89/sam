@@ -227,7 +227,7 @@ function startGame(room) {
   // 전투 모드(會戰): 1대1 전용의 작은 전장. 전국 모드는 기존 대륙 지도.
   const battle = room.mode === "battle";
   room.game = createGame(battle
-    ? { width: 160, height: 100, factions: factions.slice(0, 2), botDifficulty: room.botDifficulty || "normal", mode: "battle" }
+    ? { width: 160, height: 100, factions: factions.slice(0, 2), botDifficulty: room.botDifficulty || "normal", mode: "battle", deploy: true }
     : { width: 900, height: 560, factions, botDifficulty: room.botDifficulty || "normal" });
 
   // Tick loop: 10 ticks/sec for sim accuracy; broadcast snapshots at 5 Hz.

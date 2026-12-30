@@ -9,6 +9,7 @@
 // 은신 판정). 규칙 분기는 game.js 가 game.battle 플래그로 한다.
 
 const { TERRAIN } = require("./map");
+const weatherMod = require("./weather");
 const { tileElevations, tileSteepness } = require("../public/js/terrain-height");
 
 function rngFromSeed(seed) {
@@ -232,15 +233,35 @@ function findOpenTile(map, x, y, taken) {
 // 은신 판정: 숲 속 부대는 관찰자 측 부대/척후가 가까이(≤ REVEAL_R) 와야 보인다.
 // 교전 중이면 숨을 수 없다. buildView(플레이어 시야)와 봇 AI 가 같은 규칙을 쓴다.
 const REVEAL_R = 3;
+// 매복 대기(army.lurk) 중이면 숲뿐 아니라 구릉·산·늪에서도 숨고, 숲에서는 두 칸 앞까지 들키지 않는다.
+const HIDE = { forest: 2, hill: 3, mountain: 3, marsh: 3 };
+const LURK_SEC = 4;             // 자리를 잡고 몸을 숨기는 데 걸리는 시간
+// 지금 선 자리와 태세만 놓고 볼 때 숨어 있는가 (적이 얼마나 가까운지는 따지지 않는다)
+function inCover(game, army) {
+  const at = army.y * game.map.width + army.x, id = game.map.tiles[at];
+  if (game.fire && game.fire.burnt.has(at)) return false;         // 타 버린 숲에는 숨을 데가 없다
+  return id === "forest" || !!(army.lurk && HIDE[id] && game.simTime - (army._lurkT || 0) >= LURK_SEC);
+}
+// 밤: 여섯 날마다 이틀. 시야가 준다.
+const NIGHT_CYCLE = 360, NIGHT_FROM = 240;
+const isNight = (game) => !!game.battle && !!game.tac && game.simTime % NIGHT_CYCLE >= NIGHT_FROM;
+const dim = (game) => weatherMod.current(game).visionMul * (isNight(game) ? 0.7 : 1);
+const citySight = (c) => (c.isCapital ? 16 : 11);
+// 부대의 시야 반경. 화면과 봇이 같은 값을 쓴다.
+function sight(game, a) {
+  const t = TERRAIN[game.map.tiles[a.y * game.map.width + a.x]];
+  return Math.max(2, Math.round((a.visionBase || 6) * ((t && t.visionMod) || 1) * dim(game)));
+}
+
 function isConcealed(game, army, viewerId) {
-  if (!game.battle) return false;
+  if (!game.battle || !inCover(game, army)) return false;
   const id = game.map.tiles[army.y * game.map.width + army.x];
-  if (id !== "forest") return false;
+  const R = army.lurk && game.simTime - (army._lurkT || 0) >= LURK_SEC ? HIDE[id] : REVEAL_R;
   if (army._lastCombatT && game.simTime - army._lastCombatT < 6) return false;
   if (army._fireT != null && game.simTime - army._fireT < 6) return false;    // 화살이 날아온 곳은 들통난다
   for (const b of game.armies) {
     if (!b.alive || b.ownerId !== viewerId) continue;
-    if (Math.max(Math.abs(b.x - army.x), Math.abs(b.y - army.y)) <= REVEAL_R) return false;
+    if (Math.max(Math.abs(b.x - army.x), Math.abs(b.y - army.y)) <= R) return false;
   }
   for (const s of game.spies) {
     if (s.ownerId !== viewerId) continue;
@@ -299,16 +320,17 @@ function visibleEnemies(game, viewerId) {
   const out = [];
   const mine = game.armies.filter((a) => a.alive && a.ownerId === viewerId);
   const myCities = game.cities.filter((c) => c.ownerId === viewerId);
-  for (const e of game.armies) {
+  const eyes = mine.map((m) => [m, sight(game, m)]), camp = dim(game);
+  // 허수아비도 진짜 적으로 보인다 — 가까이 가기 전에는 알 수 없다.
+  for (const e of game.tac ? game.armies.concat(game.tac.decoys) : game.armies) {
     if (!e.alive || !game.isHostile(viewerId, e.ownerId)) continue;
     let seen = false;
-    for (const m of mine) {
-      const r = (m.visionBase || 6) + 1;
+    for (const [m, r] of eyes) {
       if (Math.hypot(m.x - e.x, m.y - e.y) <= r) { seen = true; break; }
     }
     if (!seen) {
       for (const c of myCities) {
-        if (Math.hypot(c.x - e.x, c.y - e.y) <= (c.isCapital ? 9 : 6)) { seen = true; break; }
+        if (Math.hypot(c.x - e.x, c.y - e.y) <= Math.max(2, Math.round(citySight(c) * camp))) { seen = true; break; }
       }
     }
     if (!seen) {
@@ -323,5 +345,5 @@ function visibleEnemies(game, viewerId) {
 
 module.exports = {
   generateBattlefield, ROSTER, BOT_TROOP_MULT, findOpenTile,
-  isConcealed, visibleEnemies, isGorge, isPass, queueInPass, REVEAL_R,
+  isConcealed, inCover, HIDE, isNight, NIGHT_CYCLE, NIGHT_FROM, dim, sight, citySight, visibleEnemies, isGorge, isPass, queueInPass, REVEAL_R,
 };

@@ -1090,6 +1090,90 @@ function drawSeal() {
 
 // --- 비네트: 가장자리를 살짝 어둡게 — 화면에 깊이가 생긴다. 리사이즈 때만 재생성.
 let vignetteGrad = null, vignetteKey = "";
+// 지략 표식: 포진 구역 · 군량고 · 녹각 · 허수아비 · 기습 연출
+// 화공 상태: 타는 칸은 서버가 보내고, 꺼진 칸은 그을음으로 쌓아 둔다.
+const unpack = (s) => { let n = 0; return s ? s.split(".").map((q) => (n += parseInt(q, 36))) : []; };
+let fireSt = null;
+state.fireState = (v) => {
+  if (!v || !v.fire) { fireSt = null; return null; }
+  if (!fireSt || fireSt.view !== v) fireSt = { view: v, enc: null, cells: [], burnt: new Set(unpack(v.scorch)), ver: (fireSt ? fireSt.ver : 0) + 1 };
+  if (fireSt.enc !== v.fire.cells) {
+    const now = unpack(v.fire.cells), set = new Set(now);
+    for (const i of fireSt.cells) if (!set.has(i)) fireSt.burnt.add(i);
+    fireSt.enc = v.fire.cells; fireSt.cells = now; fireSt.ver++;
+  }
+  return fireSt;
+};
+const FUEL_KO = { forest: ["숲", "크게 오래 탄다"], marsh: ["갈대밭", "확 타오른다"], plain: ["풀밭", "빠르게 훑고 지나간다"], hill: ["덤불 비탈", "위쪽으로 잘 오른다"], city: ["진영", "천천히 옮겨 붙는다"] };
+function windArrow(x, y, ang, len, col) {       // 불길이 갈 방향
+  const a = tileToScreen(x, y), b = tileToScreen(x + Math.cos(ang) * len, y + Math.sin(ang) * len), th = Math.atan2(b.y - a.y, b.x - a.x);
+  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(b.x + Math.cos(th) * 12, b.y + Math.sin(th) * 12); ctx.lineTo(b.x + Math.cos(th + 2.4) * 10, b.y + Math.sin(th + 2.4) * 10); ctx.lineTo(b.x + Math.cos(th - 2.4) * 10, b.y + Math.sin(th - 2.4) * 10); ctx.fill();
+}
+function drawFire(v, z) {
+  const f = state.fireState(v); if (!f) return;
+  const w = v.map.width;
+  if (!state.use3D) {
+    for (const i of f.burnt) { const s = tileToScreen(i % w, (i / w) | 0); ctx.fillStyle = "rgba(25,20,16,0.55)"; ctx.fillRect(s.x - z / 2, s.y - z / 2, z + 1, z + 1); }
+    const t = performance.now() / 120;
+    for (const i of f.cells) { const s = tileToScreen(i % w, (i / w) | 0); ctx.fillStyle = `rgba(255,${90 + 70 * Math.sin(t + i)},20,0.75)`; ctx.beginPath(); ctx.arc(s.x, s.y, z * (0.5 + 0.12 * Math.sin(t * 1.3 + i * 2)), 0, 7); ctx.fill(); }
+  }
+  // 화공을 겨누는 동안: 그 땅이 얼마나 타는지, 바람이 불길을 어디로 미는지 보여 준다.
+  if (state.pendingOrder !== "strat:fire") return;
+  const by = state.selected && v.armies.find((a) => a.id === state.selected.id), def = (v.stratagems || state.stratagems || {}).fire;
+  const R = by ? (/archer|crossbow/.test(by.type) ? (def && def.shootRange) || 11 : (def && def.range) || 7) : 0;
+  if (by) {      // 불을 놓을 수 있는 땅의 테두리
+    ctx.beginPath();
+    for (let k = 0; k <= 48; k++) { const s = tileToScreen(by.x + Math.cos(k / 24 * Math.PI) * R, by.y + Math.sin(k / 24 * Math.PI) * R); if (k) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y); }
+    ctx.lineWidth = 2.5; ctx.strokeStyle = "rgba(255,150,50,0.9)"; ctx.setLineDash([9, 6]); ctx.stroke(); ctx.setLineDash([]);
+  }
+  if (!state.cursorTile) return;
+  const c = state.cursorTile, kind = v.map.tiles[c.y * w + c.x], k = FUEL_KO[kind], dry = v.fire.dry, burnt = f.burnt.has(c.y * w + c.x), far = by && Math.hypot(c.x - by.x, c.y - by.y) > R + 0.5, ok = k && dry >= 0.3 && !burnt && !far;
+  if (ok) windArrow(c.x, c.y, v.fire.a, 2 + v.fire.s * 6, "rgba(255,140,40,0.95)");
+  const s = tileToScreen(c.x, c.y), txt = far ? "너무 멀다" : burnt ? "이미 탄 땅" : !k ? "탈 것이 없는 땅" : dry < 0.3 ? "젖어서 불이 붙지 않는다" : `${k[0]} — ${k[1]}`;
+  ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineWidth = 4;
+  ctx.strokeStyle = "rgba(20,10,4,0.9)"; ctx.fillStyle = ok ? "#ffc070" : "#c8bca8"; ctx.strokeText(txt, s.x, s.y + 26); ctx.fillText(txt, s.x, s.y + 26);
+}
+
+function drawTactics(v, z) {
+  const T = v.tac; if (!T) return;
+  drawFire(v, z);
+  const tag = (x, y, ch, fill, text, sub) => {
+    const s = tileToScreen(x, y), r = Math.max(9, Math.min(15, z * 0.4)), cy = s.y - (state.use3D ? Math.max(10, z * 0.7) : 0);
+    ctx.beginPath(); ctx.arc(s.x, cy, r, 0, Math.PI * 2); ctx.fillStyle = fill; ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,240,205,0.9)"; ctx.stroke();
+    ctx.fillStyle = "#fff4d8"; ctx.font = `bold ${Math.round(r * 1.15)}px serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(ch, s.x, cy + 1);
+    if (text && z > 9) { ctx.font = "bold 11px sans-serif"; ctx.lineWidth = 3; ctx.strokeStyle = "rgba(20,12,6,0.85)"; ctx.strokeText(text, s.x, cy + r + 9); ctx.fillStyle = sub || "#f3e2b8"; ctx.fillText(text, s.x, cy + r + 9); }
+  };
+  if (T.deploy) {
+    const W = v.map.width, H = v.map.height;
+    for (const [d, col, w] of [[T.zone, "rgba(255,214,120,0.95)", 3], [T.van, "rgba(140,220,150,0.75)", 2]]) {
+      const x = T.side > 0 ? d + 0.5 : W - 1.5 - d;
+      ctx.strokeStyle = col; ctx.lineWidth = w; ctx.setLineDash([10, 7]); ctx.beginPath();
+      for (let y = 0; y < H; y += 2) { const s = tileToScreen(x, y); if (y) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y); }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+  for (const d of T.depots || []) {
+    const mine = d.ownerId === v.you;
+    tag(d.x, d.y, d.burned ? "焚" : "糧", d.burned ? "rgba(60,50,45,0.9)" : mine ? "rgba(60,110,60,0.95)" : "rgba(160,40,30,0.95)",
+      d.burned ? "불탄 군량고" : d.burn > 0 ? `불타는 중 ${Math.round(d.burn * 100)}%` : mine ? "아군 군량고" : "적 군량고", d.burn > 0 && !d.burned ? "#ff9060" : null);
+  }
+  for (const s of T.stakes || []) if (T.deploy || z < 22 || !state.use3D) tag(s.x, s.y, "柵", s.ownerId === v.you ? "rgba(90,70,45,0.9)" : "rgba(140,45,30,0.9)");
+  for (const d of T.decoys || []) tag(d.x, d.y, "虛", "rgba(80,70,120,0.92)", "허수아비");
+  const now = performance.now();
+  state.tacFx = (state.tacFx || []).filter((f) => now - f.t0 < 2600);
+  for (const f of state.tacFx) {
+    const k = (now - f.t0) / 2600, s = tileToScreen(f.x, f.y), pop = Math.min(1, k * 9), size = (f.kind === "depot" ? 30 : 22 + 12 * Math.min(1.4, f.k || 0)) * (1.6 - 0.6 * pop);
+    ctx.globalAlpha = Math.min(1, (1 - k) * 2.2);
+    ctx.font = `900 ${Math.round(size)}px serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineWidth = 6;
+    ctx.strokeStyle = "rgba(30,8,4,0.9)"; ctx.fillStyle = f.kind === "depot" ? "#ffb060" : f.bad ? "#ff6a50" : "#ffe08a";
+    const t = f.kind === "depot" ? "군량 소실" : f.kind === "blaze" ? (f.bad ? "불길에 휩싸였다!" : "화공 적중!") : f.kind === "broken" ? (f.bad ? "진법 붕괴!" : "적진 붕괴!") : f.bad ? "기습당함!" : "기습 성공!", yy = s.y - 60 - k * 26;
+    ctx.strokeText(t, s.x, yy); ctx.fillText(t, s.x, yy); ctx.globalAlpha = 1;
+  }
+}
+
 function drawVignette() {
   const W = window.innerWidth, H = window.innerHeight;
   const key = W + "x" + H;
@@ -1466,6 +1550,8 @@ function draw() {
     ctx.setLineDash([]);
   }
 
+  drawTactics(v, z);
+
   // 매복 표식. 서버는 내가 건 매복만 내려보내므로 여기 있는 건 전부 내 것이다.
   // 잔여 시간에 따라 점점 흐려져 "곧 풀린다"를 색으로 알 수 있게 한다.
   for (const amb of v.ambushes || []) {
@@ -1812,6 +1898,7 @@ function draw() {
       if (z >= 12 && a.formation) parts.push(a.forming ? "재정렬" : formLabel(a.formation));
       if (isMine && z >= 12) parts.push(stateLabel(a.state) + (a.fortLevel ? " ⛫" + a.fortLevel : ""));
       if (a.charging) parts.push("돌격!");
+      if (a.lurk) parts.push("伏 매복"); else if (a.cover) parts.push("은신");
       if (parts.length) {
         const lbl = parts.join(" · ");
         ctx.font = a.general ? "bold 10px sans-serif" : "10px sans-serif";
@@ -1821,6 +1908,15 @@ function draw() {
         ctx.fillStyle = a.general ? "#8a5410" : "#2a2014";
         ctx.fillText(lbl, cs.x, by - bh / 2 - 8);
       }
+    }
+
+    // 혼란: 기습에 당한 부대 (적·아군 모두 보인다)
+    const woe = [a.blaze > 0.05 && "불길", a.shock > 0.1 && (a.shock >= 0.7 ? "대혼란" : "혼란"), a.enc >= 2 && (a.enc >= 3 ? "완전 포위" : "포위"), a.coh < 35 && "진법 붕괴"].filter(Boolean).slice(0, 2);
+    if (woe.length) {
+      const big = a.shock >= 0.7 || a.blaze > 0.05 || a.enc >= 3 || a.coh < 35, txt = woe.join(" · ");
+      ctx.font = "bold 12px sans-serif"; const lw = ctx.measureText(txt).width + 10, yy = by + bh / 2 + 9;
+      ctx.fillStyle = big ? "rgba(150,20,10,0.94)" : "rgba(170,90,10,0.92)"; ctx.fillRect(cs.x - lw / 2, yy - 8, lw, 16);
+      ctx.fillStyle = "#fff0d0"; ctx.fillText(txt, cs.x, yy + 0.5);
     }
 
     // Path preview

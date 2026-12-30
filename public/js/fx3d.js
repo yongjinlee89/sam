@@ -8,17 +8,17 @@
 if (!window.THREE || !window.SAM3D) return;
 const THREE = window.THREE, M3 = window.SAM3D;
 
-const MAX_P = 1600, MAX_ARROW = 2600, MAX_BODY = 900;
+const MAX_P = 6500, MAX_ARROW = 2600, MAX_BODY = 900;
 const K = 0.19;            // 병사 축척 (renderer3d 의 INF_H 와 같은 비율)
 const rnd = (a, b) => a + Math.random() * (b - a);
 
 const arrowGeo = (() => {
   // 대 + 촉 + 깃 (길이 0.5, +x 방향)
   const g = [
-    new THREE.BoxGeometry(0.46, 0.012, 0.012),
-    new THREE.ConeGeometry(0.02, 0.07, 4).rotateZ(-Math.PI / 2).translate(0.26, 0, 0),
-    new THREE.BoxGeometry(0.1, 0.05, 0.004).translate(-0.2, 0, 0),
-    new THREE.BoxGeometry(0.1, 0.004, 0.05).translate(-0.2, 0, 0),
+    new THREE.BoxGeometry(0.46, 0.03, 0.03),
+    new THREE.ConeGeometry(0.035, 0.1, 4).rotateZ(-Math.PI / 2).translate(0.26, 0, 0),
+    new THREE.BoxGeometry(0.1, 0.06, 0.008).translate(-0.2, 0, 0),
+    new THREE.BoxGeometry(0.1, 0.008, 0.06).translate(-0.2, 0, 0),
   ].map((x) => (x.index ? x.toNonIndexed() : x));
   const cols = [[0.32, 0.2, 0.1], [0.5, 0.5, 0.52], [0.85, 0.82, 0.75], [0.85, 0.82, 0.75]];
   const n = g.reduce((s, x) => s + x.attributes.position.count, 0);
@@ -31,7 +31,7 @@ const arrowGeo = (() => {
     o += cnt;
   });
   const out = new THREE.BufferGeometry();
-  for (let i = 0; i < p.length; i++) p[i] *= 0.34;
+  for (let i = 0; i < p.length; i++) p[i] *= 0.6;
   out.setAttribute("position", new THREE.BufferAttribute(p, 3));
   out.setAttribute("normal", new THREE.BufferAttribute(m, 3));
   out.setAttribute("color", new THREE.BufferAttribute(c, 3));
@@ -41,7 +41,7 @@ const arrowGeo = (() => {
 M3.makeFX = function (heightAt) {
   const root = new THREE.Group();
 
-  // --- 파티클: 0 흙먼지, 1 불꽃, 2 핏빛 흙 ---
+  // --- 파티클: 0 흙먼지, 1 불꽃, 2 핏빛 흙, 3 불길, 4 연기 ---
   const P = [];
   for (let i = 0; i < MAX_P; i++) P.push({ life: 0, max: 1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, size: 1, kind: 0 });
   let pHead = 0;
@@ -59,7 +59,10 @@ M3.makeFX = function (heightAt) {
       void main(){ vec2 q = gl_PointCoord - 0.5; float r = length(q) * 2.0; if (r > 1.0) discard;
         if (vK < 0.5) { float a = pow(1.0 - r, 1.4) * vA; gl_FragColor = vec4(0.70, 0.60, 0.44, a); }
         else if (vK < 1.5) { float a = pow(1.0 - r, 2.0) * vA; gl_FragColor = vec4(1.0, 0.86, 0.5, a); }
-        else { float a = (1.0 - r) * vA; gl_FragColor = vec4(0.32, 0.07, 0.04, a); } }`,
+        else if (vK < 2.5) { float a = (1.0 - r) * vA; gl_FragColor = vec4(0.32, 0.07, 0.04, a); }
+        else if (vK < 3.5) { float up = 1.0 - gl_PointCoord.y; float wd = mix(0.34, 0.03, pow(up, 0.8)); float a = smoothstep(wd, wd * 0.15, abs(q.x + 0.05 * sin(up * 9.0 + vA * 14.0))) * smoothstep(0.0, 0.18, up) * smoothstep(1.0, 0.55, up);
+          vec3 c = mix(vec3(0.85, 0.13, 0.01), vec3(1.0, 0.74, 0.22), clamp(a * 1.2 - up * 0.75, 0.0, 1.0)); gl_FragColor = vec4(c, a * min(1.0, vA * 2.0)); }
+        else { float a = pow(1.0 - r, 1.2) * vA; gl_FragColor = vec4(0.17, 0.155, 0.15, a); } }`,
   });
   const points = new THREE.Points(pg, pm);
   points.frustumCulled = false; points.renderOrder = 25;
@@ -110,6 +113,15 @@ M3.makeFX = function (heightAt) {
       for (let i = 0; i < n; i++) emit(1, x + rnd(-0.12, 0.12), heightAt(x, z) + rnd(0.08, 0.16), z + rnd(-0.12, 0.12),
         rnd(-0.5, 0.5), rnd(0.2, 0.8), rnd(-0.5, 0.5), rnd(0.018, 0.04), rnd(0.12, 0.3));
     },
+    // 타는 땅 한 칸: 넘실대는 불길과, 바람에 쓸려 가는 연기
+    flame(x, z, wx, wz, size) {
+      const px = x + rnd(-0.5, 0.5), pz = z + rnd(-0.5, 0.5);
+      emit(3, px, heightAt(px, pz) + 0.1 * size, pz, wx * 0.45 + rnd(-0.08, 0.08), rnd(0.15, 0.6) * size, wz * 0.45 + rnd(-0.08, 0.08), size * rnd(0.55, 1.25), rnd(0.35, 0.85));
+    },
+    smoke(x, z, wx, wz, size) {
+      const px = x + rnd(-0.4, 0.4), pz = z + rnd(-0.4, 0.4);
+      emit(4, px, heightAt(px, pz) + 0.6 * size, pz, wx + rnd(-0.12, 0.12), rnd(0.35, 0.7), wz + rnd(-0.12, 0.12), size * rnd(0.9, 1.6), rnd(2.6, 5));
+    },
     hit(x, z) {
       for (let i = 0; i < 2; i++) emit(2, x, heightAt(x, z) + 0.09, z, rnd(-0.2, 0.2), rnd(0.1, 0.4), rnd(-0.2, 0.2), rnd(0.02, 0.05), rnd(0.2, 0.4));
     },
@@ -118,7 +130,8 @@ M3.makeFX = function (heightAt) {
       const a = arrows[aHead]; aHead = (aHead + 1) % MAX_ARROW;
       const D = Math.hypot(x1 - x0, z1 - z0);
       a.x0 = x0; a.z0 = z0; a.y0 = heightAt(x0, z0) + 0.6 * K; a.x1 = x1; a.z1 = z1; a.y1 = heightAt(x1, z1) + 0.02;
-      a.lob = lob; a.T = (lob > 0.8 ? 0.55 + D * 0.085 : 0.16 + D * 0.045) * (slow || 1);      // 서버의 비행 시간과 같다 a.t = -delay; a.stick = rnd(3, 7); a.on = true; a.landed = false;
+      a.lob = lob; a.T = (lob > 0.8 ? 0.55 + D * 0.085 : 0.16 + D * 0.045) * (slow || 1);      // 서버의 비행 시간과 같다
+      a.t = -delay; a.stick = rnd(3, 7); a.on = true; a.landed = false;
     },
     fallen(hex, type, x, z, yaw) {
       const b = bodyPool(hex, type), i = b.head; b.head = (b.head + 1) % MAX_BODY;
@@ -134,11 +147,13 @@ M3.makeFX = function (heightAt) {
         if (p.life > 0) {
           p.life -= dt;
           p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
-          if (p.kind) p.vy -= 5 * dt; else { p.vx *= 1 - dt * 0.8; p.vz *= 1 - dt * 0.8; }
+          if (p.kind > 2) p.vy *= 1 - dt * 0.25; else if (p.kind) p.vy -= 5 * dt; else { p.vx *= 1 - dt * 0.8; p.vz *= 1 - dt * 0.8; }
         }
         const k = Math.max(0, p.life / p.max);
         pPos.setXYZ(i, p.x, p.y, p.z);
-        pDat.setXYZ(i, p.kind ? p.size : p.size * (1.7 - k * 0.9), p.life > 0 ? (p.kind === 0 ? 0.34 * Math.min(1, (1 - k) * 6) * k : p.kind === 1 ? k : 0.8 * k) : 0, p.kind);
+        const sz = p.kind === 0 ? p.size * (1.7 - k * 0.9) : p.kind === 3 ? p.size * (0.45 + 0.55 * k) : p.kind === 4 ? p.size * (2.6 - 1.8 * k) : p.size;
+        const al = p.life <= 0 ? 0 : p.kind === 0 ? 0.34 * Math.min(1, (1 - k) * 6) * k : p.kind === 1 || p.kind === 3 ? k : p.kind === 4 ? 0.42 * Math.min(1, (1 - k) * 5) * k : 0.8 * k;
+        pDat.setXYZ(i, sz, al, p.kind);
       }
       pPos.needsUpdate = pDat.needsUpdate = true;
 

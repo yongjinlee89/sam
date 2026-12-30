@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
 <meta name="theme-color" content="#1a1410" />
 <title>삼국 황제 시뮬레이션</title>
-<link rel="stylesheet" href="/css/style.css?v=20270105" />
+<link rel="stylesheet" href="/css/style.css?v=20270113" />
 </head>
 <body>
 
@@ -91,6 +91,8 @@
       <span id="hudGold" class="res">💰 0</span>
       <span id="hudFood" class="res">🌾 0</span>
       <span id="hudManpower" class="res">⚔ 0</span>
+      <span id="hudWind" class="res hidden"></span>
+      <span id="hudNight" class="res hidden" title="밤에는 시야가 줄고 기습이 쉬워집니다"></span>
       <span id="hudSpeed">▶ 1x</span>
     </div>
     <div class="hud-block right">
@@ -137,6 +139,21 @@
           <button data-valor="charge" title="14초간 피해 +35%, 행군 +40%. 받는 피해 +12%, 피로 +12">🐎 돌격 <kbd>Z</kbd></button>
           <button data-valor="rally" title="8칸 안 모든 아군 사기 상승, 피로 회복 (전군 공용)">🥁 고무 <kbd>X</kbd></button>
         </div>
+      </div>
+      <div id="tacRow" class="hidden">
+        <div class="group-label" style="margin-top:8px">지략</div>
+        <div class="ord-row">
+          <button data-tac="lurk" title="숲·구릉·산·늪에 숨어 기다리다, 적이 지나갈 때 스스로 덮친다. 기습당한 적은 혼란에 빠진다">伏 매복 대기 <kbd>C</kbd></button>
+          <button data-tac="feint" title="본영 쪽으로 물러나는 척한다. 쫓아온 적은 대열이 풀려 다른 부대의 공격에 크게 당한다">거짓 후퇴 <kbd>V</kbd></button>
+        </div>
+        <div class="ord-row">
+          <button data-tac="surround" title="고른 부대들이 저마다 다른 방향으로 돌아가 적을 에워싼 뒤 한꺼번에 조인다. 둘러싸인 적은 대열이 무너지고 이탈병이 생긴다">圍 포위 공격 <kbd>B</kbd></button>
+        </div>
+        <div class="ord-row">
+          <button data-tac="stake" title="녹각: 걸린 기병은 돌격이 끊기고 병력을 잃는다. 개전 뒤에는 보병 3칸 안, 군자금 20">녹각 <kbd>F</kbd></button>
+          <button data-tac="decoy" title="허수아비: 적에게는 2,500명 부대로 보인다. 개전 뒤에는 보병 8칸 안, 군자금 40">허수아비 <kbd>G</kbd></button>
+        </div>
+        <div id="tacHint" class="muted small"></div>
       </div>
       <div class="group-label" style="margin-top:8px">진형 <span id="formState" class="muted small"></span></div>
       <div class="ord-row">
@@ -341,6 +358,14 @@
   <div id="forceBar" class="hidden" title="전세 — 개전 때와 비교한 양군의 남은 병력">
     <span id="fbMe"></span><div class="fb-track"><i id="fbFill"></i></div><span id="fbFoe"></span>
   </div>
+  <div id="deployBar" class="hidden">
+    <b id="depTime"></b>
+    <span class="muted small">부대 선택 → 우클릭(더블탭) 배치 · 노란 선까지 (초록 선까지는 별동대 하나, 숨을 곳만)</span>
+    <button data-tac="stake" title="기병을 막는 장애물. 다시 찍으면 거둔다"></button>
+    <button data-tac="decoy" title="적에게 진짜 부대로 보인다. 다시 찍으면 거둔다"></button>
+    <button data-tac="depot" title="불타면 전군이 굶는다. 본영에서 여덟 칸 이상 떨어뜨려 숨긴다">군량고 옮기기</button>
+    <button id="btnDeployGo">⚔ 개전</button>
+  </div>
   <div id="toast" class="hidden"></div>
 
   <div id="hud-bottom">
@@ -358,17 +383,17 @@
 </div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/js/client.js?v=20270105"></script>
+<script src="/js/client.js?v=20270113"></script>
 <script src="/vendor/three.min.js"></script>
-<script src="/js/renderer.js?v=20270105"></script>
-<script src="/js/models3d.js?v=20270105"></script>
-<script src="/js/fx3d.js?v=20270105"></script>
-<script src="/js/terrain-height.js?v=20270105"></script>
-<script src="/js/crowd.js?v=20270105"></script>
-<script src="/js/renderer3d.js?v=20270105"></script>
-<script src="/js/input.js?v=20270105"></script>
-<script src="/js/voice.js?v=20270105"></script>
-<script src="/js/ui.js?v=20270105"></script>
-<script src="/js/audio.js?v=20270105"></script>
+<script src="/js/renderer.js?v=20270113"></script>
+<script src="/js/models3d.js?v=20270113"></script>
+<script src="/js/fx3d.js?v=20270113"></script>
+<script src="/js/terrain-height.js?v=20270113"></script>
+<script src="/js/crowd.js?v=20270113"></script>
+<script src="/js/renderer3d.js?v=20270113"></script>
+<script src="/js/input.js?v=20270113"></script>
+<script src="/js/voice.js?v=20270113"></script>
+<script src="/js/ui.js?v=20270113"></script>
+<script src="/js/audio.js?v=20270113"></script>
 </body>
 </html>

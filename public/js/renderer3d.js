@@ -71,9 +71,9 @@ const camera = new THREE.PerspectiveCamera(50, 1, 0.3, 3000);
 
 // 라이팅: 오후의 낮은 해(북서) + 하늘빛. 그림자 절두체는 매 프레임 카메라 시선점을
 // 따라다닌다 (updateSun) — 지도 전체를 덮으면 그림자가 뭉개진다.
-let sun = null;
+let sun = null, hemi = null;
 function addLights() {
-  scene.add(new THREE.HemisphereLight(0xcfdcf2, 0x6b5a3c, 0.42));
+  hemi = new THREE.HemisphereLight(0xcfdcf2, 0x6b5a3c, 0.42); scene.add(hemi);
   sun = new THREE.DirectionalLight(0xffe2b4, 2.3);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
@@ -113,6 +113,8 @@ const armyPool = state.__pool3d = new Map(); state.heightAt3D = (x, z) => height
 const cityPool = new Map();   // cityId → { group, sig }
 const cityRadius = new Map(); // "x,y" → 성곽 반경 (주둔 부대 배치용)
 let fogTex = null, terrTex = null, baseTex = null;
+// 불탄 땅(r)과 타는 땅(g). 지면과 나무 셰이더가 함께 읽는다.
+const uBurn = { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }; uBurn.value.needsUpdate = true;
 let lastFogVer = -1, lastTerrVer = -1;
 
 // 지형 고도 (타일 단위). 전부 "타일 폭 = 1" 세계 좌표.
@@ -314,7 +316,7 @@ function buildWorld(v) {
   const treeFog = fogTex;
   treeMat.onBeforeCompile = (sh) => {
     sh.uniforms.uTroop = uTroop;
-    sh.uniforms.uFog = { value: treeFog };
+    sh.uniforms.uFog = { value: treeFog }; sh.uniforms.uBurn = uBurn;
     sh.uniforms.uFogK = { value: battle ? 0.92 : 0 };
     sh.uniforms.uSize = { value: new THREE.Vector2(w, h) };
     sh.vertexShader = "varying vec3 vOp; varying vec2 vFuv; uniform vec2 uSize; uniform vec3 uTroop[24];\n" + sh.vertexShader
@@ -323,7 +325,7 @@ ${TROOP_GLSL}
         vOp = position + instanceMatrix[3].xyz;
         vFuv = vec2(instanceMatrix[3].x / uSize.x, 1.0 - instanceMatrix[3].z / uSize.y);`);
     // 잎 뭉치: 매끈한 덩어리 표면을 잘게 부순다 (명암 + 법선 흔들기).
-    sh.fragmentShader = `varying vec3 vOp; varying vec2 vFuv; uniform sampler2D uFog; uniform float uFogK; uniform vec2 uSize;
+    sh.fragmentShader = `varying vec3 vOp; varying vec2 vFuv; uniform sampler2D uFog, uBurn; uniform float uFogK; uniform vec2 uSize;
       float lh(vec3 p){ p = fract(p * 0.3183 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
       float ln(vec3 x){ vec3 i = floor(x), f = fract(x); f = f*f*(3.0-2.0*f);
         return mix(mix(mix(lh(i),lh(i+vec3(1,0,0)),f.x),mix(lh(i+vec3(0,1,0)),lh(i+vec3(1,1,0)),f.x),f.y),
@@ -333,6 +335,7 @@ ${TROOP_GLSL}
         float lf = ln(vOp * 17.0) * 0.65 + ln(vOp * 39.0) * 0.35;
         diffuseColor.rgb *= 0.35 + lf * 1.25;
         { vec2 fuv = vFuv, fe = 0.9 / uSize;       // 시야 밖: 색을 빼고 짙게 가라앉힌다 (경계는 부드럽게)
+          vec4 bn = texture2D(uBurn, fuv); if (bn.r > 0.45 && lf < 0.62) discard; diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.05, 0.045, 0.04), bn.r * 0.95) + vec3(0.9, 0.26, 0.03) * bn.g * lf * 0.5;
           float fa = texture2D(uFog, fuv).a * 0.4 + 0.15 * (texture2D(uFog, fuv + vec2(fe.x, 0.0)).a + texture2D(uFog, fuv - vec2(fe.x, 0.0)).a
             + texture2D(uFog, fuv + vec2(0.0, fe.y)).a + texture2D(uFog, fuv - vec2(0.0, fe.y)).a);
           float fk = smoothstep(0.06, 0.42, fa) * uFogK;
@@ -386,14 +389,14 @@ function groundMaterial(map, battle) {
   const mat = new THREE.MeshStandardMaterial({ map: baseTex, roughness: 1, metalness: 0, envMapIntensity: 0.55 });
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uSplat = { value: tex };
-    sh.uniforms.uFog = { value: fogTex };
+    sh.uniforms.uFog = { value: fogTex }; sh.uniforms.uBurn = uBurn;
     sh.uniforms.uFogK = { value: battle ? 0.92 : 0 };
     sh.uniforms.uReal = uReal;
     sh.uniforms.uSize = { value: new THREE.Vector2(w, h) };
     sh.vertexShader = "varying vec3 vWp; varying vec3 vWn;\n" + sh.vertexShader
       .replace("#include <begin_vertex>", "#include <begin_vertex>\n vWp = position; vWn = normal;");
     sh.fragmentShader = `varying vec3 vWp; varying vec3 vWn;
-      uniform sampler2D uSplat, uFog; uniform float uReal, uFogK; uniform vec2 uSize;
+      uniform sampler2D uSplat, uFog, uBurn; uniform float uReal, uFogK; uniform vec2 uSize;
       float gh(vec2 p){ p = fract(p * vec2(0.1031, 0.1137)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x * 17.0); }
       float gn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
         return mix(mix(gh(i), gh(i+vec2(1,0)), f.x), mix(gh(i+vec2(0,1)), gh(i+vec2(1,1)), f.x), f.y); }
@@ -416,6 +419,8 @@ function groundMaterial(map, battle) {
         real *= mix(1.0, 0.62 + blade * 0.76, fine);
         diffuseColor.rgb = mix(diffuseColor.rgb, real, uReal);
         { vec2 fuv = vec2(wp.x / uSize.x, 1.0 - wp.y / uSize.y), fe = 0.9 / uSize;       // 시야 밖: 색을 빼고 짙게 가라앉힌다 (경계는 부드럽게)
+          vec4 bn = texture2D(uBurn, fuv + (vec2(gn(wp * 2.3), gn(wp * 2.3 + 17.0)) - 0.5) * 1.1 / uSize); float bk = smoothstep(0.22, 0.75, bn.r + (gn(wp * 5.0) - 0.5) * 0.45);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.045, 0.04, 0.036) * (0.7 + 0.8 * mid), bk * 0.88) + vec3(0.75, 0.16, 0.02) * smoothstep(0.35, 0.8, bn.g) * smoothstep(0.5, 0.8, gn(wp * 7.0)) * 0.55;
           float fa = texture2D(uFog, fuv).a * 0.4 + 0.15 * (texture2D(uFog, fuv + vec2(fe.x, 0.0)).a + texture2D(uFog, fuv - vec2(fe.x, 0.0)).a
             + texture2D(uFog, fuv + vec2(0.0, fe.y)).a + texture2D(uFog, fuv - vec2(0.0, fe.y)).a);
           float fk = smoothstep(0.06, 0.42, fa) * uFogK;
@@ -608,8 +613,8 @@ function syncCities(v) {
 // --- 부대: 병사 인스턴스 군집 -------------------------------------------------
 // 병사 하나 = 실제 한 명. 3천 부대는 3천 명이 서 있다. (전국 모드의 초대군만 상한을 둔다)
 const MAX_SOLDIERS = 6000;
-const INF_H = 0.15, CAV_H = 0.14;           // 모델 키 → 월드 축척. 산과 숲 앞에서 사람은 개미만 하다.
-const DIM = { inf: { x: 0.07, z: 0.07 }, cav: { x: 0.155, z: 0.085 } };   // 앞뒤·좌우 간격
+const INF_H = 0.125, CAV_H = 0.12;           // 모델 키 → 월드 축척. 산과 숲 앞에서 사람은 개미만 하다.
+const DIM = { inf: { x: 0.056, z: 0.056 }, cav: { x: 0.124, z: 0.068 } };   // 앞뒤·좌우 간격
 const FXK = INF_H / 0.78;
 
 function soldierCount(strength) {
@@ -963,7 +968,7 @@ const HI_CAP = 2600, Crowd = window.SAMCrowd;
 function aimArmy(e, wx, wz, yaw, hiR, stride) {
   const n = e.n, focusX = state.camera.x + 0.5, focusZ = state.camera.y + 0.5, fold = e.fold;
   const useHi = hiR > 0 && Math.hypot(wx - focusX, wz - focusZ) < hiR + Math.max(e.ext, fold ? e.colLen || 9 : 0);
-  const key = wx.toFixed(3) + "," + wz.toFixed(3) + "," + yaw.toFixed(3) + "," + fold + "," + e.foeK.toFixed(2) + "," + e.fx.toFixed(1) + "," + e.fz.toFixed(1) + "," + n + "," + stride
+  const key = wx.toFixed(3) + "," + wz.toFixed(3) + "," + yaw.toFixed(3) + "," + fold + "," + e.foeK.toFixed(2) + "," + e.fx.toFixed(1) + "," + e.fz.toFixed(1) + "," + n + "," + stride + (e.strayK > 0.02 ? "," + e.strayK.toFixed(2) + Math.floor(M3.uTime.value * 2) : "")
     + (useHi ? "," + focusX.toFixed(1) + "," + focusZ.toFixed(1) + "," + hiR.toFixed(1) : "");
   // 화면 밖에 있다 다시 들어온 부대는 이미 자리를 잡은 모습으로 나타난다.
   const nowT = performance.now(), away = nowT - (e.poseT || 0) > 1500; e.poseT = nowT;
@@ -975,6 +980,7 @@ function aimArmy(e, wx, wz, yaw, hiR, stride) {
   const D = e.cav ? DIM.cav : DIM.inf, cell = D.x * D.z * 1.15;     // 한 사람이 차지하는 비탈면 넓이
   if (fold) buildFlow(e, n * cell, Math.min(2.4, Math.sqrt(n * cell) * 0.5));
 
+  const sk = e.strayK || 0, tm0 = M3.uTime.value;
   // 1) 대열에서의 제자리
   const yC = heightAt(wx, wz);
   let r = 0;
@@ -997,7 +1003,12 @@ function aimArmy(e, wx, wz, yaw, hiR, stride) {
         if (dh * dh > 0.003 && r2 > 0.01) { const k = 1 / Math.sqrt(1 + dh * dh / r2); ox *= k; oz *= k; }
         for (let k = 0; k < 7 && blockedAt(wx + ox, wz + oz, false); k++) { ox *= 0.8; oz *= 0.8; }
       }
-      TX[i] = wx + ox; TZ[i] = wz + oz; TF[i] = p.yaw + yaw;
+      TF[i] = p.yaw + yaw;
+      if (sk > 0 && p.h2 < sk) {        // 대열에서 떨어져 나온 병사: 제자리를 잃고 진 둘레를 헤맨다
+        const an = p.h1 * 40 + tm0 * (p.h1 - 0.5) * 0.12, rr = (0.35 + ((p.h1 * 7.3) % 1) * 1.5) * (0.5 + sk);
+        ox += Math.cos(an) * rr; oz += Math.sin(an) * rr; TF[i] += (p.h1 - 0.5) * 5 * sk;
+      }
+      TX[i] = wx + ox; TZ[i] = wz + oz;
     }
   }
   if (e.rematch && stride === 1 && !away) reassign(e, n, c, -sn);
@@ -1094,7 +1105,7 @@ function solveCrowd(list) {
   for (const e of list) if (e.lastStride === 1 && e.cx[0] === e.cx[0]) {
     if (!e.asleep) awake += e.n;
     groups.push({ n: e.n, x: e.cx, z: e.cz, y: e.cy, px: e.px, pz: e.pz, side: e.owner, asleep: e.asleep,
-      rad: (e.cav ? 0.04 : 0.032) + e.mk * (e.cav ? 0.005 : 0.01), mass: (e.cav ? 3 : 1) * (e.garrison ? 4 : 1), move: e.move });
+      rad: (e.cav ? 0.034 : 0.027) + e.mk * (e.cav ? 0.004 : 0.006), mass: (e.cav ? 3 : 1) * (e.garrison ? 4 : 1), move: e.move });
   }
   if (!awake || (awake > 26000 && crowdTick++ & 1)) return;        // 아주 큰 싸움은 한 프레임 걸러 푼다
   state.__crowdTouch = Crowd.solve(groups, crowdBlocked);
@@ -1170,8 +1181,8 @@ function supportOf(e, dx, dz) {          // (dx,dz) 방향으로 대열이 뻗�
   const c = Math.cos(e.cur || 0), s = Math.sin(e.cur || 0), lx = dx * c + dz * s, lz = -dx * s + dz * c;
   return e.sup[(Math.round(Math.atan2(lz, lx) / (Math.PI * 2) * 32) + 32) % 32];
 }
-// 맞붙은 두 대열은 시간이 갈수록 서로 파고든다: 뾰족한 진의 끝이 닿은 뒤 날개까지 맞물린다.
-function meld(a, b) { return 0.7 + 3.3 * Math.min(a.flow || 0, b.flow || 0) * (a.garrison || b.garrison ? 0.2 : 1); }
+// 맞붙은 두 대열은 앞줄만 얕게 맞물린다. 통째로 포개지지 않는다.
+function meld(a, b) { return 0.3 + 0.9 * Math.min(a.flow || 0, b.flow || 0) * (a.garrison || b.garrison ? 0.2 : 1); }
 function separateArmies() {
   for (const e of spread) { e.tx = 0; e.tz = 0; }
   // 백병전 중인 부대는 상대와 앞줄이 맞닿을 때까지 다가선다 (규칙상의 교전 거리는 몇 칸이지만
@@ -1270,7 +1281,7 @@ function battleFX(v, dt) {
         e.cyc = cyc;
         let tx = a.shot[0] + 0.5, tz = a.shot[1] + 0.5, r = 1.4;
         for (const [, o] of armyPool) if (o.owner !== e.owner && o.x != null && Math.hypot(o.bx - tx, o.bz - tz) < 1.6) { tx = o.x; tz = o.z; r = Math.max(1, o.ext * 0.75); break; }
-        const c = Math.cos(e.cur), s = Math.sin(e.cur), n = Math.min(240, Math.ceil(e.n * 0.16));
+        const c = Math.cos(e.cur), s = Math.sin(e.cur), n = Math.min(320, Math.ceil(e.n * 0.2));
         for (let i = 0; i < n; i++) {
           const p = e.pts[(i * 7919) % e.n], an = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * r;
           const q = (i * 7919) % e.n, live = Math.abs(e.cx[q] - e.x) < 30;
@@ -1306,6 +1317,8 @@ function syncArmies(v) {
     const glyph = String(a.general || (fac && fac.name) || "軍").charAt(0);
     const sig = a.ownerId + "|" + (a.formation || "eorin") + "|" + a.type + "|" + garrisonR + "|" + glyph;
     let e = armyPool.get(a.id);
+    // 포진 중에는 걸어가지 않고 찍은 자리에 바로 선다.
+    if (e && v.tac && v.tac.deploy && e.bx != null && Math.hypot(e.bx - a.x - 0.5, e.bz - a.y - 0.5) > 0.6) { freeArmy(e); armyPool.delete(a.id); e = null; }
     if (e && n < e.n) fell(e, e.n - n, a.inCombat);
     else if (e && n > e.n && n <= e.pts.length) { e.cx.fill(NaN, e.n, n); e.settled = false; }      // 합류한 병사
     if (e && e.sig === sig && n <= e.pts.length && (n > e.pts.length * 0.7 || n < 12)) e.n = n;
@@ -1375,6 +1388,7 @@ function syncArmies(v) {
     }
     // 맞붙은 적의 방향 (앞줄 판정·몸 돌리기·연출용)
     e.melee = !!a.inCombat;
+    { const want = a.coh == null || garrisonR ? 0 : Math.max(0, Math.min(0.85, (75 - a.coh) / 60)); e.strayK = (e.strayK || 0) + (want - (e.strayK || 0)) * Math.min(1, fDt * 0.7); }
     const oldFoe = e.foe && armyPool.get(e.foe.id) === e.foe ? e.foe : null; e.foe = null;
     if (a.inCombat || a.shot) {
       let bd = 1e9, bx = 0, bz = 0;
@@ -1423,7 +1437,7 @@ function syncArmies(v) {
 
     const u = e.sm.u;
     const walk = Math.max(step3, e.shuffle || 0);           // 자리를 옮기는 병사도 발을 놀린다
-    u.uPhase.value = (u.uPhase.value + Math.min(0.3, walk * (e.cav ? 22 : 34))) % 6283.185307;
+    u.uPhase.value = (u.uPhase.value + Math.min(0.3, walk * (e.cav ? 26 : 41))) % 6283.185307;
     u.uFight.value += ((a.inCombat ? 1 : 0) - u.uFight.value) * ease(0.08);
     u.uShoot.value += ((a.shot && !a.inCombat ? 1 : 0) - u.uShoot.value) * ease(0.1);
     { const per = a.vol != null ? 3.4 / Math.max(0.2, v.speed || 2) : 1.7;     // 시위를 당기는 박자 = 서버의 일제 사격 간격
@@ -1618,6 +1632,86 @@ function rallyWave() {
   rallyRing.position.set(r.x + 0.5, heightAt(r.x + 0.5, r.y + 0.5) + 0.12, r.y + 0.5);
   rallyRing.scale.set(R, 1, R); rallyRing.material.opacity = (1 - k) * 0.8;
 }
+// 밤낮: 해가 지면 달빛만 남는다. 몇 초에 걸쳐 바뀐다.
+let nightK = 0;
+const DAY = { sun: new THREE.Color(0xffe2b4), sky: new THREE.Color(0xcfdcf2), far: new THREE.Color(0x8c9488) };
+const NIGHT = { sun: new THREE.Color(0x8fa9e6), sky: new THREE.Color(0x5f78b0), far: new THREE.Color(0x141a28) };
+function stepNight(v, dt) {
+  const want = v.tac && v.tac.night ? 1 : 0;
+  if (nightK === want && !stepNight.force) return;
+  nightK = want > nightK ? Math.min(1, nightK + dt / 3) : Math.max(0, nightK - dt / 3); stepNight.force = false;
+  sun.color.copy(DAY.sun).lerp(NIGHT.sun, nightK); sun.intensity = 2.3 - 1.65 * nightK;
+  hemi.color.copy(DAY.sky).lerp(NIGHT.sky, nightK); hemi.intensity = 0.42 + 0.1 * nightK;
+  if (groundBattle) { scene.background.copy(DAY.far).lerp(NIGHT.far, nightK); if (scene.fog) scene.fog.color.copy(scene.background); }
+}
+
+// 전장의 장치: 녹각(엇갈린 통나무 창) · 군량고(가마니와 천막) · 허수아비(내 눈에만 허수아비로)
+const devPool = new Map();
+let devWorld = null;
+function stakeModel() {
+  const g = new THREE.Group();
+  for (let i = 0; i < 13; i++) {
+    const z = (i - 6) * 0.17;
+    for (const s of [-1, 1]) { const p = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.5, 5), TIMBER); p.position.set(s * 0.07, 0.17, z + s * 0.03); p.rotation.z = s * 0.85; p.castShadow = true; g.add(p); }
+  }
+  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 2.2, 5).rotateX(Math.PI / 2), TIMBER); bar.position.y = 0.16; g.add(bar);
+  return g;
+}
+function depotModel(owner, burned) {
+  const g = new THREE.Group(), sack = burned ? new THREE.MeshStandardMaterial({ color: 0x1c1714, roughness: 1 }) : THATCH;
+  for (let i = 0; i < 26; i++) {
+    const a = i * 2.4, r = 0.22 * Math.sqrt(i), b = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, burned ? 0.1 : 0.26 + (i % 3) * 0.05, 8), sack);
+    b.position.set(Math.cos(a) * r, 0.13, Math.sin(a) * r); b.castShadow = true; g.add(b);
+  }
+  if (!burned) {
+    const cloth = new THREE.MeshStandardMaterial({ color: new THREE.Color(factionHex(owner)).multiplyScalar(0.8), roughness: 0.95, side: THREE.DoubleSide });
+    for (const [x, z] of [[1.3, 0.5], [-1.2, 0.7], [0.2, -1.35]]) { const t = tent(0.34, x > 1 ? cloth : CANVAS); t.position.set(x, 0, z); g.add(t); }
+  }
+  return g;
+}
+function decoyModel(owner) {
+  const g = new THREE.Group(), n = 160, body = new THREE.InstancedMesh(new THREE.ConeGeometry(0.03, 0.17, 5), THATCH, n), m = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) { m.makeTranslation(((i / 16) | 0) * 0.16 - 0.7, 0.08, (i % 16) * 0.13 - 1); body.setMatrixAt(i, m); }
+  body.frustumCulled = false; g.add(body);
+  return g;
+}
+function syncDevices(v) {
+  if (devWorld !== world) { devPool.clear(); devWorld = world; stepNight.force = true; }
+  const T = v.tac, want = new Map();
+  if (T) {
+    for (const s of T.stakes || []) want.set(s.id, ["k", s]);
+    for (const d of T.depots || []) want.set(d.id + (d.burned ? "x" : ""), ["g", d]);
+    for (const d of T.decoys || []) want.set(d.id, ["d", d]);
+  }
+  for (const [id, o] of devPool) if (!want.has(id)) { scene.remove(o); o.traverse((q) => { if (q.geometry) q.geometry.dispose(); }); devPool.delete(id); }
+  for (const [id, [k, d]] of want) {
+    let o = devPool.get(id);
+    if (!o) { o = k === "k" ? stakeModel() : k === "g" ? depotModel(d.ownerId, d.burned) : decoyModel(v.you); devPool.set(id, o); scene.add(o); }
+    if (o.userData.x !== d.x || o.userData.y !== d.y) { o.userData.x = d.x; o.userData.y = d.y; o.position.set(d.x + 0.5, heightAt(d.x + 0.5, d.y + 0.5), d.y + 0.5); }
+  }
+}
+// 화공: 서버가 보내는 타는 칸을 불길·연기로, 탄 자리는 그을음으로 그린다.
+let burnKey = null, flameAcc = 0, smokeAcc = 0;
+function syncFire(v, dt) {
+  const f = state.fireState(v), w = v.map.width, h = v.map.height, T = uBurn.value;
+  const key = f ? f.ver + "/" + w : "none";
+  if (burnKey !== key || (T.image.width !== w && f)) {
+    burnKey = key;
+    let tex = T;
+    if (f && T.image.width !== w) { T.dispose(); tex = uBurn.value = new THREE.DataTexture(new Uint8Array(w * h * 4), w, h); tex.magFilter = tex.minFilter = THREE.LinearFilter; }
+    const d = tex.image.data; d.fill(0);
+    if (f) { const put = (i, r, g) => { const q = ((h - 1 - ((i / w) | 0)) * w + i % w) * 4; d[q] = r; d[q + 1] = g; }; for (const i of f.burnt) put(i, 255, 0); for (const i of f.cells) put(i, 150, 200); }
+    tex.needsUpdate = true;
+  }
+  if (!f || !f.cells.length || dt <= 0) return;
+  const cx = state.camera.x + 0.5, cz = state.camera.y + 0.5, R = Math.max(14, camDist * 1.5), near = f.cells.filter((i) => Math.hypot(i % w - cx, ((i / w) | 0) - cz) < R);
+  if (!near.length) return;
+  const wx = Math.cos(v.fire.a) * (0.2 + v.fire.s * 1.6), wz = Math.sin(v.fire.a) * (0.2 + v.fire.s * 1.6), many = near.length > 150 ? 1.4 : 1;
+  flameAcc = Math.min(220, flameAcc + dt * Math.min(4200, near.length * 26)); smokeAcc = Math.min(20, smokeAcc + dt * Math.min(330, near.length * 1.6));
+  const tall = (i) => (v.map.tiles[i] === "forest" ? 1.5 : v.map.tiles[i] === "plain" ? 0.75 : 1);
+  for (; flameAcc >= 1; flameAcc--) { const i = near[(Math.random() * near.length) | 0]; fx.flame(i % w + 0.5, ((i / w) | 0) + 0.5, wx, wz, tall(i) * many); }
+  for (; smokeAcc >= 1; smokeAcc--) { const i = near[(Math.random() * near.length) | 0]; fx.smoke(i % w + 0.5, ((i / w) | 0) + 0.5, wx, wz, tall(i) * many); }
+}
 let lastT = 0;
 function renderOnce() {
   if (!state.use3D) return;
@@ -1639,8 +1733,8 @@ function renderOnce() {
   syncArmies(v);
   if (!fx) fx = M3.makeFX(heightAt);
   if (fx.root.parent !== scene) { fx.clear(); scene.add(fx.root); }
-  battleFX(v, dt);
-  rallyWave();
+  battleFX(v, dt); syncFire(v, dt);
+  rallyWave(); syncDevices(v); stepNight(v, Math.min(0.1, fDt || 0.016));
   fx.update(dt, renderer.domElement.height / (2 * Math.tan(camera.fov * Math.PI / 360)), camDist < 7);
   syncCursor();
   renderer.render(scene, camera);

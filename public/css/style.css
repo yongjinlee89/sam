@@ -366,3 +366,34 @@ body.in-game #btnSoundLobby { display: none; }
 #audioPanel input[type=range] { flex: 1; min-width: 0; accent-color: #e9c779; }
 #audioPanel button { flex: 1; }
 #hud-top button { white-space: nowrap; }
+
+/* === 지략: 포진 막대 ======================================================= */
+#deployBar {
+  position: absolute; top: 84px; left: 50%; transform: translateX(-50%); z-index: 12; width: max-content; max-width: min(540px, 94vw);
+  display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 8px; padding: 8px 12px;
+  background: rgba(20, 14, 10, 0.92); border: 1px solid #8a6a34; border-radius: 8px;
+}
+#deployBar.hidden { display: none; }
+#deployBar b { color: #f3d58c; font-size: 16px; white-space: nowrap; }
+#deployBar button { width: auto; flex: none; margin: 0; padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+#deployBar button.active, #tacRow button.active { outline: 2px solid #e9c779; }
+#btnDeployGo { background: linear-gradient(#a33a24, #6d2014); }
+.ord-row button[data-tac] { font-size: 11px; white-space: nowrap; background: linear-gradient(#2f4a38, #1f3226); }
+.ord-row button[data-tac].disabled { opacity: .45; }
+/* 좁은 세로 화면: 상단 정보는 두 줄로 나눠 글자가 세로로 쪼개지지 않게 한다 */
+#hudDay, #hudSpeed, .res { white-space: nowrap; }
+@media (max-width: 720px) and (orientation: portrait) {
+  #hud-top { flex-direction: column; align-items: stretch; gap: 4px; padding: 4px 6px; }
+  .hud-block { gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .hud-block > * { flex: none; }
+  .hud-block.right button { padding: 6px 9px; font-size: 12px; }
+  #forceBar { top: 84px; }
+  #deployBar { top: 104px; padding: 6px 8px; }
+  #deployBar .muted { font-size: 11px; }
+  #deployBar button { padding: 6px 9px; font-size: 12px; }
+}
+.conds { margin: 4px 0 6px; font-size: 11px; line-height: 1.55; }
+.conds > div { display: flex; justify-content: space-between; gap: 8px; color: #d8c8a8; }
+.conds i { font-style: normal; margin-left: 7px; }
+.conds .good { color: #8fd49a; } .conds .bad { color: #ff9072; }
+@media (max-width: 1500px) { #hudSpeed { display: none; } }

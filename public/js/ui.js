@@ -74,6 +74,17 @@ function updateUI() {
       + `화공 ${pctOf(wx.fireMul)} · 매복 ${pctOf(wx.ambushMul)}`;
   }
 
+  // 바람: 전투 모드에서는 불길의 방향과 화살의 정확도를 좌우한다. 화살표는 화면에서 바람이 가는 쪽.
+  const wd = $("hudWind");
+  if (wd) {
+    wd.classList.toggle("hidden", !v.fire);
+    if (v.fire) {
+      const a = v.fire.a - (state.use3D ? (state.camera.yaw || 0) : 0), ar = "→↘↓↙←↖↑↗"[((Math.round(a / (Math.PI / 4)) % 8) + 8) % 8];
+      wd.textContent = `${ar} ${v.fire.name} ${v.fire.s < 0.2 ? "잔잔" : v.fire.s < 0.45 ? "약" : v.fire.s < 0.75 ? "중" : "강"}${v.fire.dry < 0.3 ? " · 젖음" : v.fire.dry >= 1.4 ? " · 바싹 마름" : ""}`;
+      wd.title = "바람이 가는 쪽으로 불길이 번집니다. 비가 온 뒤에는 땅이 말라야 불이 붙습니다.";
+    }
+  }
+
   // 외교 제안 뱃지 — 미처리 제안이 있으면 버튼에 개수를 띄운다.
   const badge = $("diploBadge");
   if (badge) {
@@ -108,7 +119,7 @@ function updateUI() {
     if (spyBtn) spyBtn.textContent = battle ? "척후(30G)" : "세작(50G)";
     const buildBtn = document.querySelector('#orders button[data-order="build"]');
     if (buildBtn) buildBtn.textContent = battle ? "진 치기" : "보루 건설";
-    if (battle && state.toast) state.toast("전투 개시 — 적 본영을 함락하거나 적군을 전멸시켜라");
+    if (battle && state.toast) state.toast(v.tac && v.tac.deploy ? "포진 — 부대를 고르고 우클릭으로 배치하세요. 적은 볼 수 없습니다" : "전투 개시 — 적 본영을 함락하거나 적군을 전멸시켜라");
   }
 
   const fb = $("forceBar");
@@ -124,6 +135,7 @@ function updateUI() {
     }
   }
   updateValor(v);
+  updateTactics(v);
 
   if (v.empire) {
     const rate = (n) => {
@@ -198,6 +210,10 @@ function updateUI() {
       ${stat("훈련", Math.round(a.training), a.training / 100, "#6b9c5a")}
       <div class="stat"><span class="lbl">군량</span><span class="val">${supplyMsg}</span></div>
       ${a.touch ? `<div class="stat" title="적과 맞닿은 폭이 넓을수록 양쪽 피해가 빠르게 커집니다. 둘러싸이면 불리합니다."><span class="lbl">접촉</span><span class="val">폭 ${a.touch[0]}${a.touch[1] >= 35 ? ` · <span style="color:${a.touch[1] >= 60 ? "#ff8866" : "#ffaa00"}">${a.touch[1] >= 60 ? "포위" : "측면"} ${a.touch[1]}%</span>` : ""}${a.touch[2] ? ' · <span style="color:#ff8866">짓눌림</span>' : ""}</span></div>` : ""}
+      ${v.fire && a.coh != null ? stat("대열", a.coh < 35 ? "무너짐" : a.coh < 75 ? "흐트러짐" : "온전", a.coh / 100, a.coh < 35 ? "#d94a3a" : a.coh < 75 ? "#d99a3a" : "#7fae6a") : ""}
+      ${a.cond && a.cond.length ? `<div class="conds" title="지금 이 부대에 걸린 전투 조건 (주는 피해 / 받는 피해)">${a.cond.map(([n, d, t]) => `<div><span>${n}</span><b>${d ? `<i class="${d > 0 ? "good" : "bad"}">공 ${d > 0 ? "+" : ""}${d}%</i>` : ""}${t ? `<i class="${t < 0 ? "good" : "bad"}">피해 ${t > 0 ? "+" : ""}${t}%</i>` : ""}</b></div>`).join("")}</div>` : ""}
+      ${a.shock > 0.1 ? `<div class="stat" title="기습을 당해 대열이 무너졌습니다. 회복될 때까지 훨씬 많이 죽고 거의 반격하지 못합니다."><span class="lbl">혼란</span><span class="val" style="color:#ff8866">${a.shock >= 0.7 ? "대혼란" : "흔들림"}</span></div>` : ""}
+      ${a.lurk || a.cover ? `<div class="stat"><span class="lbl">은신</span><span class="val" style="color:#8fd49a">${a.lurk ? (a.cover ? "매복 대기 — 지나가는 적을 덮친다" : "몸을 숨기는 중") : "숲에 가려 잘 안 보인다"}</span></div>` : ""}
       ${a.ammo != null ? stat("화살", a.ammo + "%", a.ammo / 100, "#c9a24a") : ""}
       ${formLine}
       ${a.state === "build" ? `<div class="stat"><span class="lbl">축성</span><span class="val">${Math.round(a.fortBuildProgress * 100)}%</span></div>` : ""}
@@ -226,7 +242,7 @@ function updateUI() {
 
   // Highlight pending order button
   document.querySelectorAll('#orders button').forEach((b) => {
-    if (b.dataset.form || b.dataset.policy) return; // 각자 전용 로직이 켠다
+    if (b.dataset.form || b.dataset.policy || b.dataset.tac) return; // 각자 전용 로직이 켠다
     if (b.dataset.strat) b.classList.toggle("active", state.pendingOrder === "strat:" + b.dataset.strat);
     else b.classList.toggle("active", state.pendingOrder === b.dataset.order);
   });
@@ -536,6 +552,53 @@ window.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "")) return;
   const kind = { KeyZ: "charge", KeyX: "rally" }[e.code];
   if (kind) issueValor(kind);
+});
+
+// === 지략: 포진 · 매복 대기 · 거짓 후퇴 · 장치 ================================
+function updateTactics(v) {
+  const T = v.tac, bar = $("deployBar"), row = $("tacRow");
+  if (row) row.classList.toggle("hidden", !T);
+  if (bar) bar.classList.toggle("hidden", !T || !T.deploy);
+  const sky = $("hudNight");
+  if (sky) {
+    sky.classList.toggle("hidden", !T);
+    if (T) { const s = Math.max(0, Math.ceil((T.turnAt - v.simTime) / Math.max(0.5, v.speed || 2))); sky.textContent = T.deploy ? "포진" : T.night ? `🌙 밤 ${s}초` : `☀ 낮 ${s}초`; }
+  }
+  if (!T) return;
+  const left = T.left || {}, now = v.simTime, k = v.speed || 2, subj = valorSubjects(v);
+  if (T.deploy) {
+    $("depTime").textContent = T.ready ? "상대를 기다리는 중" : `포진 ${T.deploy}초`;
+    $("btnDeployGo").disabled = !!T.ready;
+    bar.querySelector('[data-tac="stake"]').textContent = `녹각 ${left.stakes}`;
+    bar.querySelector('[data-tac="decoy"]').textContent = `허수아비 ${left.decoys}`;
+  }
+  if (row) {
+    const feint = subj.length ? Math.min(...subj.map((a) => (a.feintAt || 0) - now)) : 0;
+    const set = (key, html, off) => { const b = row.querySelector(`[data-tac="${key}"]`); if (b.dataset.l !== html) { b.dataset.l = html; b.innerHTML = html; } b.classList.toggle("disabled", !!off); };
+    set("lurk", (subj.length && subj.every((a) => a.lurk) ? "伏 매복 풀기" : "伏 매복 대기") + " <kbd>C</kbd>");
+    set("feint", feint > 0 ? `거짓 후퇴 ${Math.ceil(feint / k)}초` : "거짓 후퇴 <kbd>V</kbd>", feint > 0 || T.deploy);
+    set("surround", "圍 포위 공격 <kbd>B</kbd>", subj.length < 2 || T.deploy);
+    set("stake", `녹각 ${left.stakes} <kbd>F</kbd>`, !left.stakes);
+    set("decoy", `허수아비 ${left.decoys} <kbd>G</kbd>`, !left.decoys);
+  }
+  document.querySelectorAll("[data-tac]").forEach((b) => b.classList.toggle("active", state.pendingOrder === "tac:" + b.dataset.tac));
+  const hint = $("tacHint");
+  if (hint) hint.textContent = { "tac:stake": "녹각을 세울 땅을 클릭 (기병을 막는다)", "tac:surround": "에워쌀 적 부대를 클릭 — 저마다 다른 방향을 맡는다", "tac:decoy": "허수아비를 세울 땅을 클릭 (적에게 2,500명으로 보인다)" }[state.pendingOrder] || "";
+}
+function issueTactic(kind) {
+  const v = state.gameView; if (!v || !v.tac) return;
+  if (kind === "surround" && valorSubjects(v).length < 2) { state.toast("부대를 둘 이상 고르세요 (좌드래그)", true); return; }
+  if (kind === "stake" || kind === "decoy" || kind === "depot" || kind === "surround") { const key = "tac:" + kind; state.pendingOrder = state.pendingOrder === key ? null : key; updateUI(); return; }
+  const subj = valorSubjects(v); if (!subj.length) { state.toast("먼저 부대를 고르세요", true); return; }
+  const all = subj.every((a) => a.lurk);
+  for (const a of subj) { if (kind === "lurk" && !all && a.lurk) continue; state.sendOrder({ type: "tactic", kind, armyId: a.id }); }
+}
+document.querySelectorAll("[data-tac]").forEach((b) => { b.onclick = () => issueTactic(b.dataset.tac); });
+if ($("btnDeployGo")) $("btnDeployGo").onclick = () => { state.pendingOrder = null; state.sendOrder({ type: "tactic", kind: "ready" }); };
+window.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "")) return;
+  const kind = { KeyC: "lurk", KeyV: "feint", KeyF: "stake", KeyG: "decoy", KeyB: "surround" }[e.code];
+  if (kind) issueTactic(kind);
 });
 
 // 진형 버튼 — 단일/묶음 모두. 전환에는 재정렬 시간이 걸린다(서버가 타이머를 건다).
@@ -1025,7 +1088,7 @@ function stratDefs() {
 // 검사해 화면과 실제 판정이 어긋나지 않게 한다.
 function stratBlockReason(army, v, def) {
   if (!army) return "부대를 선택하세요";
-  if (!army.gen) return "장수가 없는 부대는 계략을 쓸 수 없습니다";
+  if (!army.gen && !def.noGen) return "장수가 없는 부대는 계략을 쓸 수 없습니다";
   if (army.strength < def.minStrength) return `병력 ${def.minStrength.toLocaleString()} 이상 필요`;
   if (army.stratCd > 0) return `재정비 ${Math.ceil(army.stratCd)}일 남음`;
   if (v.empire && v.empire.gold < def.gold) return `금 ${def.gold} 부족`;
@@ -1041,7 +1104,7 @@ function updateStratButtons(army, v) {
     b.classList.toggle("disabled", !!reason);
     b.title = reason
       ? `${def.name} — ${reason}`
-      : `${def.name} (금 ${def.gold}, 사거리 ${def.range}, 대기 ${def.cooldownDays}일)
+      : `${def.name} (금 ${def.gold}, 사거리 ${def.shootRange && army && /archer|crossbow/.test(army.type) ? def.shootRange : def.range}, 대기 ${def.cooldownDays}일)
 ${def.desc}`;
   });
 
@@ -1061,6 +1124,7 @@ ${def.desc}`;
   if (!pending) { hint.textContent = ""; return; }
   const def = defs[pending];
   if (pending === "ambush") hint.textContent = `매복할 타일을 클릭 (숲·구릉·산·늪, ${def.range}칸 이내)`;
+  else if (pending === "fire" && v.fire) hint.textContent = `불을 놓을 땅을 클릭 (${army && /archer|crossbow/.test(army.type) ? def.shootRange : def.range}칸 이내). 지금 ${v.fire.name}`;
   else if (pending === "raid") hint.textContent = `적 부대 또는 적 도시를 클릭 (${def.range}칸 이내)`;
   else hint.textContent = `적 부대를 클릭 (${def.range}칸 이내)`;
 }

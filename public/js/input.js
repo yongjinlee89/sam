@@ -339,7 +339,7 @@ function handleClick(sx, sy) {
   if (state.pendingOrder) {
     const lab = labelAt(sx, sy, (r) => r.ownerId !== state.you);
     const foe = lab && state.gameView.armies.find((a) => a.id === lab.id);
-    if (foe) tile = xy(posOf(foe));
+    if (foe && (state.pendingOrder === "tac:surround" || !String(state.pendingOrder).startsWith("tac:"))) tile = xy(posOf(foe));
   } else {
     const lab = labelAt(sx, sy, (r) => r.ownerId === state.you);
     const same = lab ? state.gameView.armies.filter((a) => a.ownerId === state.you && labelAt(sx, sy, (r) => r.id === a.id)) : [];
@@ -357,6 +357,15 @@ function handleClick(sx, sy) {
     }
   }
   const tx = Math.round(tile.x), ty = Math.round(tile.y);
+
+  // 지략 장치(녹각·허수아비·군량고): 땅을 찍어 놓는다. 녹각은 남은 만큼 이어서 놓을 수 있다.
+  if (typeof state.pendingOrder === "string" && state.pendingOrder.startsWith("tac:")) {
+    const kind = state.pendingOrder.slice(4), tac = state.gameView.tac || {};
+    state.sendOrder(kind === "surround" ? { type: "tactic", kind, armyIds: selectedArmyIds(), x: tx, y: ty } : { type: "tactic", kind, x: tx, y: ty });
+    if (!(tac.deploy && kind !== "depot" && ((tac.left || {})[kind + "s"] || 0) > 1)) state.pendingOrder = null;
+    window.SAM.updateUI && window.SAM.updateUI();
+    return;
+  }
 
   // Pending rally order: format "rally:<cityId>"
   if (typeof state.pendingOrder === "string" && state.pendingOrder.startsWith("rally:")) {
@@ -391,7 +400,7 @@ function handleClick(sx, sy) {
     state.pendingOrder = null;
     if (state.selected && state.selected.kind === "army") {
       const armyId = state.selected.id;
-      if (kind === "ambush") {
+      if (kind === "ambush" || (kind === "fire" && state.gameView.fire)) {
         state.sendOrder({ type: "stratagem", kind, armyId, x: tx, y: ty });
       } else {
         // 공격 명령과 같은 관대한 히트 판정 — 부대 표식 근처를 누르면 잡힌다.

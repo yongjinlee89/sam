@@ -3,6 +3,7 @@
 const { applyOrder } = require("./game");
 const stratMod = require("./stratagem");
 const battleMod = require("./battle");
+const tactics = require("./tactics");
 
 // Per-bot memory (keyed by playerId, scoped under the game). Earlier this was per-game
 // shared, which caused all bots to step on each other's decision cadence.
@@ -46,6 +47,7 @@ function runBotAI(game, playerId) {
 
   // 전투 모드: 내정이 없고 전술만 있다 — 전용 두뇌로 분기.
   if (game.battle) {
+    if (tactics.deploying(game)) { tactics.botDeploy(game, playerId); return; }
     if (game.simTime - mem.lastDecide >= Math.max(1.5, 4 * t.decideMul)) {
       mem.lastDecide = game.simTime;
       battleBotTurn(game, playerId, mem, t);
@@ -419,7 +421,7 @@ function battleBotTurn(game, playerId, mem, tt) {
     else if (mem.rest[a.id] && a.morale >= 55 && a.supplyDays >= 4) mem.rest[a.id] = false;
     if (!mem.rest[a.id]) { if (a.state !== "retreat") fit.push(a); continue; }
     if (!myCamp) continue;
-    if (cheby(a, myCamp) > 1) {
+    if (cheby(a, myCamp) > 8) {
       // 교전 중이면 패주(후퇴 명령), 아니면 본영으로 행군.
       if (a.state !== "retreat" || !a.path || a.path.length === 0) moveTo(a, myCamp.x, myCamp.y, "rest");
     } else if (a.state !== "defend" && a.state !== "fortified") {
@@ -429,12 +431,15 @@ function battleBotTurn(game, playerId, mem, tt) {
   }
 
   const guard = fit.find((a) => a.battleRole === "guard");
-  const field = fit.filter((a) => a !== guard);
+  const held = tactics.botHeld(game, playerId, seen);
+  const ready = fit.filter((a) => a !== guard && !held.has(a.id));
+  const errands = tactics.botErrands(game, playerId, ready, seen, { attackArmy, moveTo });
+  const field = ready.filter((a) => !errands.has(a.id));
 
   // 야전군이 소멸했고 본영 근처에 적도 안 보이면, 중군이 직접 적 본영으로 나간다 —
   // 양쪽 수비대가 각자 본영에 틀어박혀 영원히 대치하는 것을 막는다.
   let sortie = false;
-  if (!field.length && guard && enemyCamp && !seen.some((e) => cheby(e, myCamp || guard) <= 12)) {
+  if (!field.length && !held.size && !errands.size && guard && enemyCamp && !seen.some((e) => cheby(e, myCamp || guard) <= 12)) {
     mem.sortieT = mem.sortieT || game.simTime;
     sortie = game.simTime - mem.sortieT > 40;
   } else {

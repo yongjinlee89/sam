@@ -689,8 +689,8 @@ console.log("\n=== 전투 모드 ===");
     let d = mkDuel("archer", 6); for (let i = 0; i < 60; i++) d.q.tick(200);
     const bow6 = 2000 - d.B.strength;
     check("궁병은 6칸 밖을 일방적으로 때린다", bow6 > 0 && d.A.strength === 2000 && d.A.ammo < 100, `적 -${bow6}, 화살 ${d.A.ammo.toFixed(0)}`);
-    d = mkDuel("crossbow", 6); for (let i = 0; i < 60; i++) d.q.tick(200);
-    check("노병은 6칸에 닿지 않는다", d.B.strength === 2000);
+    d = mkDuel("crossbow", 10); for (let i = 0; i < 60; i++) d.q.tick(200);
+    check("노병은 10칸에 닿지 않는다", d.B.strength === 2000);
     d = mkDuel("archer", 6); d.A.ammo = 0; for (let i = 0; i < 20; i++) d.q.tick(100);
     check("화살이 없으면 못 쏜다", d.B.strength === 2000, String(d.B.strength));
     d = mkDuel("archer", 2, "attack"); for (let i = 0; i < 60; i++) d.q.tick(200);
@@ -730,6 +730,35 @@ console.log("\n=== 전투 모드 ===");
     const p = findPath(flat, { x: 0, y: 1 }, { x: 8, y: 1 });
     check("길찾기가 높은 능선을 피해 돈다", p.some((s) => s.x === 4 && s.y === 2), JSON.stringify(p.map((s) => [s.x, s.y])));
     check("전장에는 타일별 높이가 있다", q.map.elev && q.map.elev.length === w * 100 && Math.max(...q.map.elev) > 3);
+  }
+
+  // 부대는 병사 수만큼 땅을 차지한다: 한 점에 모아도 벌려 서고, 포개 놓아도 걸어서 벌어진다.
+  {
+    const space = require("../server/space.js"), q = mk(), m = q.map;
+    for (let i = 0; i < m.tiles.length; i++) { m.tiles[i] = "plain"; m.elev[i] = 0; if (m.steep) m.steep[i] = 0; }
+    q.cities = q.cities.filter((c) => c.isCapital);
+    q.armies = q.armies.filter((a) => a.ownerId === "p2" ? a.battleRole === "guard" : a.battleRole !== "guard");
+    const us = q.armies.filter((a) => a.ownerId === "p1"), deep = () => { let w = 0; us.forEach((a, i) => us.forEach((b, j) => { if (j > i) w = Math.max(w, space.overlap(q, a, a.x, a.y, b, b.x, b.y)); })); return w; };
+    for (const a of us) { a.x = 70; a.y = 50; a.path = []; a.state = "defend"; a.formation = "eorin"; a.strength = a.maxStrength = 2000; a.supplyDays = 20; }
+    const before = deep(); for (let i = 0; i < 500; i++) { q.weather = { kind: "clear", daysLeft: 99 }; q.tick(100); }
+    check("포개 선 아군은 걸어서 벌어진다", before > 3 && deep() < 1, `${before.toFixed(1)}칸 → ${deep().toFixed(1)}칸`);
+    for (const a of us) applyOrder(q, "p1", { type: "move", armyId: a.id, x: 88, y: 50 });
+    for (let i = 0; i < 900; i++) { q.weather = { kind: "clear", daysLeft: 99 }; q.tick(100); }
+    check("여러 부대를 한 점에 보내도 겹쳐 서지 않는다", deep() < 1 && us.every((a) => Math.hypot(a.x - 88, a.y - 50) < 15), deep().toFixed(1));
+  }
+
+  // 불을 피해 물러난 부대는 불이 지나가면 받은 명령을 이어 간다.
+  {
+    const q = mk(), m = q.map, F = require("../server/fire.js");
+    for (let i = 0; i < m.tiles.length; i++) { m.tiles[i] = "plain"; m.elev[i] = 0; if (m.steep) m.steep[i] = 0; }
+    q.cities = q.cities.filter((c) => c.isCapital);
+    const a = q.armies.find((u) => u.ownerId === "p1" && u.battleRole !== "guard"); q.armies = q.armies.filter((u) => u === a || u.battleRole === "guard");
+    a.x = 60; a.y = 50; a.path = []; a.state = "defend"; a.supplyDays = 20;
+    applyOrder(q, "p1", { type: "move", armyId: a.id, x: 84, y: 50 });
+    q.weather = { kind: "clear", daysLeft: 99 }; if (!q.fire) F.init(q);
+    for (let y = 46; y <= 54; y++) for (const x of [61, 62, 63]) F.ignite(q, x, y, "p2", 1);
+    for (let i = 0; i < 1100; i++) { q.weather = { kind: "clear", daysLeft: 99 }; q.tick(100); }
+    check("불을 피한 부대가 원래 가던 곳으로 다시 간다", Math.hypot(a.x - 84, a.y - 50) < 3, a.x + "," + a.y);
   }
 
   // 좁은 길목: 여러 부대를 한 점에 보내도 포개지지 않고 줄지어 선다.
@@ -808,6 +837,139 @@ console.log("\n[전투 물리]");
     check("오르막 한 칸은 빗면 길이보다 더 걸린다", up > flat * Math.SQRT2, `${up.toFixed(2)} / ${flat.toFixed(2)}`);
     check("내리막도 평지보다 길다 (높이도 거리)", down > flat && down < up, down.toFixed(2));
   }
+}
+
+// --- 지략: 포진 · 매복 · 야습 · 유인 · 군량고 ------------------------------------
+console.log("\n[지략]");
+{
+  const { applyOrder } = require("../server/game.js"), bm = require("../server/battle.js");
+  const make = (deploy) => createGame({ width: 160, height: 100, factions: [{ id: "p1", name: "a", color: "#f00" }, { id: "p2", name: "b", color: "#00f" }], botDifficulty: "normal", mode: "battle", deploy });
+  // specs: [편, dx, dy, 병력, 병종, 진형, 상태]  wood: 숲으로 만들 네모 [x0,x1,y0,y1]
+  const field = (specs, wood) => {
+    const g = make(false), m = g.map; m.tiles.fill("plain"); m.elev.fill(0); if (m.steep) m.steep.fill(0);
+    g.cities = g.cities.filter((c) => c.isCapital); for (const c of g.cities) m.tiles[c.y * 160 + c.x] = "city";
+    if (wood) for (let x = wood[0]; x <= wood[1]; x++) for (let y = wood[2]; y <= wood[3]; y++) m.tiles[(50 + y) * 160 + 80 + x] = "forest";
+    g.weather = { kind: "clear", daysLeft: 99 };
+    const tm = JSON.stringify(g.armies.find((a) => a.type === "infantry" && a.battleRole !== "guard"));
+    const put = (id, own, x, y, n, type, form, state) => Object.assign(JSON.parse(tm), { id, name: id, ownerId: own, x, y, strength: n, maxStrength: n, type: type || "infantry", formation: form || "eorin", state: state || "attack", facing: own === "p1" ? 0 : Math.PI, path: [], target: null, _gen: null, generalName: null, ammo: 100, morale: 80, fatigue: 0, training: 60, trail: [] });
+    const T = specs.map((q, i) => put("t" + i, q[0], 80 + q[1], 50 + q[2], q[3], q[4], q[5], q[6]));
+    g.armies = T.concat([put("z1", "p1", 3, 3, 3000, null, null, "defend"), put("z2", "p2", 150, 95, 3000, null, null, "defend")]);
+    return { g, T };
+  };
+  const line = (x0, x1) => { const p = [], s = Math.sign(x1 - x0); for (let x = x0 + s; x !== x1 + s; x += s) p.push({ x: 80 + x, y: 50 }); return p; };
+  const loss = (n, secs, build) => { let a = 0, b = 0; for (let k = 0; k < n; k++) { const { g, T } = build(), s0 = T.map((t) => t.strength); for (let i = 0; i < secs * 5; i++) g.tick(100); T.forEach((t, i) => { const d = s0[i] - (t.alive ? t.strength : 0); if (t.ownerId === "p1") a += d; else b += d; }); } return b / Math.max(1, a); };
+  const front = loss(3, 45, () => { const r = field([["p1", -6, 0, 1500], ["p2", 6, 0, 3000]]); r.T[0].path = line(-6, 6); r.T[1].path = line(6, -6); return r; });
+  const ambush = (form) => loss(4, 45, () => { const r = field([["p1", 0, -5, 1500, "infantry", "eorin", "defend"], ["p2", 12, 0, 3000, "infantry", form, "march"]], [-3, 3, -8, -4]); r.T[1].path = line(12, -20); r.T[0].lurk = true; r.T[0]._lurkT = -99; return r; });
+  const amb = ambush("eorin"), round = ambush("bangwon");
+  check("병력이 절반이면 정면 싸움은 진다", front < 0.8, front.toFixed(2));
+  check("같은 절반 병력이라도 매복하면 크게 이긴다", amb > 3 && amb > front * 5, `정면 ${front.toFixed(2)} → 매복 ${amb.toFixed(2)}`);
+  check("방원진은 매복 피해를 줄인다", round < amb, `${round.toFixed(2)} / ${amb.toFixed(2)}`);
+  const raid = (t0) => loss(4, 45, () => { const r = field([["p1", -10, 0, 3000], ["p2", 4, 0, 3000, "infantry", "eorin", "defend"]]); r.T[0].path = line(-10, 4); r.g.simTime = t0; return r; });
+  const day = raid(10), night = raid(bm.NIGHT_FROM);
+  check("밤에 치면 낮보다 확실히 유리하다", night > day * 1.35, `낮 ${day.toFixed(2)} → 밤 ${night.toFixed(2)}`);
+  {
+    const { g, T } = field([["p1", 0, -5, 1500, "infantry", "eorin", "defend"], ["p2", 0, -2, 1500, "infantry", "eorin", "defend"], ["p1", 20, 20, 1000, "infantry", "eorin", "defend"]], [-3, 3, -8, -4]);
+    check("평지에서는 매복할 수 없다", !applyOrder(g, "p1", { type: "tactic", kind: "lurk", armyId: "t2" }).ok);
+    check("숲에서는 매복할 수 있다", applyOrder(g, "p1", { type: "tactic", kind: "lurk", armyId: "t0" }).ok && T[0].lurk);
+    T[0]._lurkT = -99;
+    check("매복한 부대는 세 칸 앞에서도 들키지 않는다", bm.isConcealed(g, T[0], "p2") && !bm.visibleEnemies(g, "p2").includes(T[0]));
+    check("적에게 보낸 화면에도 없다", !g.viewFor("p2").armies.some((a) => a.id === "t0"));
+  }
+  {
+    const { g, T } = field([["p1", 0, 0, 2000, "infantry", "eorin", "attack"], ["p2", 5, 0, 2500, "infantry", "eorin", "attack"]]);
+    T[1].path = line(5, -10);
+    const ok = applyOrder(g, "p1", { type: "tactic", kind: "feint", armyId: "t0" }).ok;
+    for (let i = 0; i < 25; i++) g.tick(100);
+    check("거짓 후퇴를 쫓는 적은 유인된다", ok && T[1]._luredT != null && T[0].state === "march", String(T[1]._luredT));
+  }
+  {
+    const { g, T } = field([["p1", 0, 0, 1500, "cavalry", "eorin", "defend"], ["p2", 30, 0, 2000, "infantry", "eorin", "defend"]]);
+    const d = g.tac.depots.find((q) => q.ownerId === "p2");
+    check("적 군량고는 찾기 전에는 모른다", !g.viewFor("p1").tac.depots.some((q) => q.ownerId === "p2"));
+    d.x = 80; d.y = 50; for (let i = 0; i < 70; i++) g.tick(100);
+    check("군량고를 불태우면 적이 굶는다", d.burned && T[1].maxSupplyDays === 4 && T[1].supplyDays <= 3, JSON.stringify(d));
+  }
+  {
+    const { g, T } = field([["p1", -20, 0, 1500, "infantry", "eorin", "defend"], ["p2", 5, 0, 1500, "cavalry", "eorin", "attack"]]);
+    T[1].path = line(5, -12); g.tac.stakes.push({ id: "k1", ownerId: "p1", x: 80, y: 50 });
+    for (let i = 0; i < 40; i++) g.tick(100);
+    check("녹각에 걸린 기병은 병력을 잃는다", T[1].strength < 1450 && !g.tac.stakes.length, String(T[1].strength));
+  }
+  {
+    const { g, T } = field([["p1", 0, 0, 1500, "infantry", "eorin", "defend"], ["p2", 14, 0, 1500, "infantry", "eorin", "defend"]]);
+    const ok = applyOrder(g, "p1", { type: "tactic", kind: "decoy", x: 88, y: 50 }).ok, id = g.tac.decoys[0] && g.tac.decoys[0].id;
+    const seen = bm.visibleEnemies(g, "p2").some((e) => e.id === id), wire = g.viewFor("p2");
+    check("허수아비는 적에게 진짜 부대로 보인다", ok && seen && wire.armies.some((a) => a.id === id) && !wire.tac.decoys.length);
+    T[1].x = 90; g.tick(100);
+    check("다가가면 들통난다", !g.tac.decoys.length);
+  }
+  {
+    const g = make(true), mine = g.armies.filter((a) => a.ownerId === "p1"), cav = mine.filter((a) => a.type === "cavalry"), side = g.tac.side.p1, X = (d) => (side > 0 ? d : 159 - d);
+    for (let i = 0; i < 20; i++) g.tick(100);
+    check("포진 중에는 시간이 멈춰 있다", g.simTime === 0 && g.viewFor("p1").tac.deploy > 0);
+    const spot = (d0, d1, id) => { for (let d = d0; d <= d1; d++) for (let y = 3; y < 97; y++) if (g.map.tiles[y * 160 + X(d)] === id) return { x: X(d), y }; return null; };
+    const at = spot(25, 40, "plain");
+    check("포진 구역 안에는 배치된다", applyOrder(g, "p1", Object.assign({ type: "move", armyId: mine[1].id }, at)).ok && mine[1].x === at.x && mine[1].y === at.y);
+    check("구역 밖 들판에는 못 세운다", !applyOrder(g, "p1", Object.assign({ type: "move", armyId: mine[1].id }, spot(50, 60, "plain"))).ok);
+    const w = spot(45, 60, "forest"), w2 = w && { x: w.x, y: w.y };
+    if (w) {
+      check("별동대 하나는 앞쪽 숲에 숨길 수 있다", applyOrder(g, "p1", Object.assign({ type: "move", armyId: cav[0].id }, w)).ok && cav[0].lurk);
+      w2.y = w.y; check("별동대는 하나뿐이다", !applyOrder(g, "p1", Object.assign({ type: "move", armyId: cav[1].id }, w2)).ok);
+    }
+    for (let i = 0; i < 5; i++) applyOrder(g, "p1", Object.assign({ type: "tactic", kind: "stake" }, { x: at.x, y: at.y + (i % 2 ? 1 : -1) * (3 + i * 3) }));
+    check("녹각은 정해진 수만 놓는다", g.tac.stakes.length <= 4 && g.tac.left.p1.stakes === 4 - g.tac.stakes.length);
+    applyOrder(g, "p1", { type: "tactic", kind: "ready" }); g.tick(100); const waiting = g.simTime === 0;
+    applyOrder(g, "p2", { type: "tactic", kind: "ready" }); g.tick(100); g.tick(100);
+    check("양쪽이 준비하면 개전한다", waiting && g.simTime > 0);
+  }
+}
+
+// --- 화공 · 포위 · 대열 ------------------------------------------------------------
+console.log("\n[화공·포위]");
+{
+  const { applyOrder } = require("../server/game.js"), F = require("../server/fire.js"), C = require("../server/conditions.js");
+  // 한 가지 땅으로 덮은 전장. 바람은 dir 쪽으로 s 세기로 고정한다.
+  const make = (tile, wx, s, dir) => {
+    const g = createGame({ width: 160, height: 100, factions: [{ id: "p1", name: "a", color: "#f00" }, { id: "p2", name: "b", color: "#00f" }], mode: "battle" });
+    g.map.tiles.fill(tile); g.map.elev.fill(0); g.cities = g.cities.filter((c) => c.isCapital); g.weather = { kind: wx, daysLeft: 99 }; g.tac.depots = [];
+    const a = g.armies.find((q) => q.ownerId === "p1" && q.type === "archer"), b = g.armies.find((q) => q.ownerId === "p2" && q.strength === 3000);
+    g.armies.length = 0; g.armies.push(a, b); Object.assign(a, { x: 72, y: 50, state: "defend", path: [], ammo: 0 }); Object.assign(b, { x: 80, y: 50, state: "defend", path: [] });
+    Object.assign(g.fire, { kind: wx, turnT: 1e9, dir: dir || 0, want: dir || 0, s, wantS: s, wet: 0 });
+    return { g, a, b, light: (x) => applyOrder(g, "p1", { type: "stratagem", kind: "fire", armyId: a.id, x: x == null ? 80 : x, y: 50 }) };
+  };
+  const burn = (tile, wx, s, secs) => { let n = 0, e = 0, w = 0; for (let k = 0; k < 4; k++) { const q = make(tile, wx, s); q.b.x = 150; q.light(); for (let i = 0; i < secs * 5; i++) q.g.tick(100); for (const i of [...q.g.fire.burnt, ...q.g.fire.cells.keys()]) { n++; const x = i % 160 - 80; e = Math.max(e, x); w = Math.max(w, -x); } } return { n: n / 4, e, w }; };
+  check("비가 오면 불이 붙지 않는다", !make("forest", "rain", 0.4).light().ok);
+  check("길에는 탈 것이 없다", !make("road", "clear", 0.4).light().ok);
+  { const q = make("plain", "clear", 0.4), gold = q.g.empires.p1.gold, r = q.light(100); check("먼 곳에는 못 놓고 값도 치르지 않는다", !r.ok && q.g.empires.p1.gold === gold); }
+  const blow = burn("plain", "wind", 0.95, 40), calm = burn("plain", "fog", 0.05, 40), wood = burn("forest", "clear", 0.35, 60), grass = burn("plain", "clear", 0.35, 60);
+  check("바람이 부는 쪽으로 훨씬 멀리 번진다", blow.e > blow.w * 2, `${blow.e} / ${blow.w}`);
+  check("강풍이면 더 넓게 탄다", blow.n > calm.n * 2, `${calm.n} → ${blow.n}`);
+  check("숲은 풀밭보다 크게 탄다", wood.n > grass.n * 1.5, `${grass.n} → ${wood.n}`);
+  { const q = make("plain", "wind", 0.95); for (let y = 0; y < 100; y++) for (let x = 84; x < 86; x++) q.g.map.tiles[y * 160 + x] = "road"; q.b.x = 150; q.light(); for (let i = 0; i < 300; i++) q.g.tick(100);
+    check("길이 불길을 끊는다", ![...q.g.fire.burnt].some((i) => i % 160 > 85)); }
+  { const q = make("forest", "clear", 0.35), s0 = q.b.strength, x0 = q.b.x; q.light(); for (let i = 0; i < 200; i++) q.g.tick(100);
+    check("불길에 든 부대는 죽고, 스스로 피해 달아난다", q.b.strength < s0 * 0.97 && (q.b.x !== x0 || q.b.y !== 50), `${s0} → ${q.b.strength}`);
+    q.g.weather.kind = "storm"; for (let i = 0; i < 150; i++) q.g.tick(100); check("폭풍우가 불을 끈다", q.g.fire.cells.size === 0); }
+  { const q = make("forest", "clear", 0.5, Math.PI); q.b.x = 150; q.light(76); const s0 = q.a.strength; for (let i = 0; i < 200; i++) q.g.tick(100); check("바람을 안고 놓으면 제 편이 탄다", q.a.strength < s0, `${s0} → ${q.a.strength}`); }
+  { const q = make("forest", "clear", 0.35); q.b.lurk = true; q.b._lurkT = -99; q.light(); for (let i = 0; i < 60; i++) q.g.tick(100); check("불은 숨은 매복을 드러낸다", !q.b.lurk); }
+  { const q = make("forest", "clear", 0.35); q.light(); for (let i = 0; i < 40; i++) q.g.tick(100); const v = q.g.snapshot ? null : F.view(q.g); check("화면에 타는 칸과 바람이 간다", !v || (v.cells.length > 0 && !!v.name)); }
+  check("트인 각도로 포위를 잰다", C.openGap([[0, 60]]) === 240 && C.openGap([[0, 60], [180, 60]]) === 60 && C.openGap([]) === 360);
+  // 같은 4,000 대 4,000 — 한 덩어리로 치느냐, 나누어 에워싸느냐
+  const siege = (dirs, form) => { let a = 0, b = 0, coh = 0; for (let k = 0; k < 3; k++) {
+    const q = make("plain", "clear", 0.3), tm = JSON.stringify(q.b); q.g.armies.length = 0;
+    const put = (id, own, x, y, n, st, f) => { const u = Object.assign(JSON.parse(tm), { id, name: id, ownerId: own, x, y, strength: n, maxStrength: n, state: st, formation: f || "eorin", _gen: null, morale: 80, fatigue: 0, supplyDays: 12 }); q.g.armies.push(u); return u; };
+    const foe = put("t", "p2", 80, 50, 4000, "defend", form), us = dirs.map(([dx, dy], i) => { const u = put("u" + i, "p1", 80 + dx, 50 + dy, Math.round(4000 / dirs.length), "attack"); let x = dx, y = dy; u.path = []; while (x || y) { x -= Math.sign(x); y -= Math.sign(y); u.path.push({ x: 80 + x, y: 50 + y }); } u.facing = Math.atan2(-dy, -dx); return u; });
+    put("z1", "p1", 3, 3, 3000, "defend"); put("z2", "p2", 150, 95, 3000, "defend");
+    for (let i = 0; i < 225; i++) q.g.tick(100);
+    a += 4000 - us.reduce((s, u) => s + u.strength, 0); b += 4000 - foe.strength; coh += foe.coh; } return { r: b / Math.max(1, a), coh: coh / 3 }; };
+  const one = siege([[-8, 0]]), three = siege([[-8, 0], [0, 8], [0, -8]]), round4 = siege([[-8, 0], [8, 0], [0, 8], [0, -8]], "bangwon"), four = siege([[-8, 0], [8, 0], [0, 8], [0, -8]]);
+  check("같은 병력이면 에워싸는 쪽이 크게 유리하다", three.r > one.r * 2 && four.r > three.r, `정면 ${one.r.toFixed(2)} · 3면 ${three.r.toFixed(2)} · 4면 ${four.r.toFixed(2)}`);
+  check("에워싸인 부대는 대열이 무너진다", four.coh < 40 && one.coh > 70, `${one.coh.toFixed(0)} → ${four.coh.toFixed(0)}`);
+  check("방원진은 포위를 훨씬 잘 버틴다", round4.r < four.r * 0.5, `${round4.r.toFixed(2)} / ${four.r.toFixed(2)}`);
+  { const q = make("plain", "clear", 0.3); q.b.coh = 100; const whole = C.deal(q.g, q.b), t0 = C.take(q.g, q.b); q.b.coh = 10; check("이탈병은 덜 죽이고 더 죽는다", C.deal(q.g, q.b) < whole * 0.6 && C.take(q.g, q.b) > t0 * 1.5); }
+  { const q = make("plain", "clear", 0.3), tm = JSON.stringify(q.a); q.g.armies.length = 1; q.g.armies[0] = q.b; const ids = [0, 1, 2].map((i) => { const u = Object.assign(JSON.parse(tm), { id: "s" + i, type: "infantry", x: 75, y: 47 + i * 3, strength: 2000 }); q.g.armies.push(u); return u; });
+    q.b.strength = 3000; const r = applyOrder(q.g, "p1", { type: "tactic", kind: "surround", armyIds: ids.map((u) => u.id), x: 80, y: 50 });
+    const ends = ids.map((u) => u.target && Math.atan2(u.target.y - 50, u.target.x - 80)); check("포위 명령은 부대마다 다른 방향을 맡긴다", r.ok && new Set(ends.map((e) => Math.round(e * 2))).size === 3, JSON.stringify([r.msg, ends])); }
 }
 
 // --- 병사 군집 (클라이언트) --------------------------------------------------------

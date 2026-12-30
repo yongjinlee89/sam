@@ -271,6 +271,7 @@ state.socket.on("game:state", (msg) => {
     // 오른쪽 정보창에 본영이 가리지 않게 시선을 살짝 옮긴다.
     if (view.mode === "battle" && window.innerWidth > 900) state.camera.x += 5;
     if (view.mode === "battle") state.camera.zoom = 30;
+    if (view.tac && view.tac.deploy) { state.camera.zoom = window.innerWidth > 900 ? 17 : 12; state.camera.x += view.tac.side * 12; }    // 포진 구역이 한눈에 들어오게
   }
   handleFxEvents(view);
   if (view.report) {
@@ -303,6 +304,7 @@ function handleFxEvents(view) {
   if (state._fxGame !== state.roomId || state._fxSeq == null || last < state._fxSeq) { state._fxGame = state.roomId; state._fxSeq = last; return; }
   for (const e of evs) {
     if ((e.seq || 0) <= state._fxSeq || !e.fx) continue;
+    if (/^(shock|depot|blaze|broken)$/.test(e.fx.kind)) (state.tacFx = state.tacFx || []).push(Object.assign({ t0: performance.now() }, e.fx));
     if (e.fx.kind === "rally") state.rallyFx = Object.assign({ t0: performance.now() }, e.fx);
   }
   state._fxSeq = last;
@@ -332,7 +334,7 @@ function getName() {
 state.mode = "campaign";
 const MODE_HINTS = {
   campaign: "전국: 대륙 전체에서 내정·외교·정복으로 천하를 통일합니다.",
-  battle: "전투: 내정 없이 한 판의 회전(1대1). 정찰하고, 진을 치고, 매복·급습으로 적 본영을 함락하거나 적군을 전멸시키면 승리.",
+  battle: "전투: 내정 없이 한 판의 회전(1대1). 먼저 서로 모르게 포진하고, 매복·야습·거짓 후퇴로 적의 허를 찌르세요. 적 본영을 함락하거나 적군을 전멸시키면 승리.",
 };
 function setMode(m) {
   state.mode = m === "battle" ? "battle" : "campaign";

@@ -299,6 +299,7 @@ function applyStratagem(game, playerId, order) {
   if (!def) return { ok: false, msg: "알 수 없는 계략" };
   const army = game.armies.find((a) => a.id === order.armyId && a.ownerId === playerId && a.alive);
   if (!army) return { ok: false, msg: "부대를 찾을 수 없습니다" };
+  if (kind === "fire" && game.battle && game.fire) return require("./fire").order(game, army, order);      // 전장의 불은 땅을 태우며 번진다
   const gate = canUse(game, army, kind);
   if (!gate.ok) return gate;
 
@@ -343,6 +344,7 @@ const BOT_STRAT_INTERVAL = 45; // sim sec
 function botStratagemTurn(game, playerId) {
   const emp = game.empires[playerId];
   if (!emp) return;
+  if (game.battle && game.fire) require("./fire").botTurn(game, playerId, require("./battle").visibleEnemies(game, playerId));
   if (game.simTime - (emp._stratT || -999) < BOT_STRAT_INTERVAL) return;
   emp._stratT = game.simTime;
   // 봇 재정은 늘 빠듯하다 (관측: 금 중앙값 ~107, p90 ~228). 큰 유보금을
@@ -363,6 +365,7 @@ function botStratagemTurn(game, playerId) {
   for (const c of mine) {
     for (const e of game.armies) {
       if (!e.alive || !game.isHostile(playerId, e.ownerId)) continue;
+      if (game.battle && require("./battle").isConcealed(game, e, playerId)) continue;   // 숨은 적은 봇도 모른다
       const d = cheby(c, e);
       if (d > STRATAGEMS.rumor.range) continue;
       const score = (e.strength / Math.max(1, d)) * (1 + (c._gen.int - 60) * 0.02);
@@ -375,7 +378,7 @@ function botStratagemTurn(game, playerId) {
   const t = tileAt(game.map, best.x, best.y);
   const flam = t ? (FLAMMABILITY[t.id] || 0) : 0;
   let kind = null;
-  if (d <= STRATAGEMS.fire.range && flam > 0 && wx.fireMul >= 1.0) kind = "fire";
+  if (d <= STRATAGEMS.fire.range && flam > 0 && wx.fireMul >= 1.0 && !game.fire) kind = "fire";
   else if (d <= STRATAGEMS.raid.range && best.supplyDays > 4) kind = "raid";
   else if (d <= STRATAGEMS.rumor.range && best.morale > 45) kind = "rumor";
 

@@ -13,8 +13,8 @@ const battleMod = require("./battle");
 const physics = require("./physics");
 
 const RANGED = {
-  archer:   { name: "궁병", range: 7.0, rate: 0.00062, vs: { infantry: 1.0, cavalry: 1.05, archer: 1.15, crossbow: 1.1 }, arc: 1 },
-  crossbow: { name: "노병", range: 5.0, rate: 0.00074, vs: { infantry: 1.1, cavalry: 1.7, archer: 1.15, crossbow: 1.0 }, arc: 0 },
+  archer:   { name: "궁병", range: 11.0, rate: 0.0036, vs: { infantry: 1.0, cavalry: 1.05, archer: 1.15, crossbow: 1.1 }, arc: 1 },
+  crossbow: { name: "노병", range: 8.5, rate: 0.0036, vs: { infantry: 1.1, cavalry: 1.7, archer: 1.15, crossbow: 1.0 }, arc: 0 },
 };
 const isRanged = (a) => !!RANGED[a.type];
 
@@ -82,7 +82,7 @@ function stepRanged(game, dt, hooks) {
   const shooters = game.armies.filter((a) => canShoot(game, a));
   if (!shooters.length) return;
   const byId = new Map(game.armies.map((a) => [a.id, a]));
-  const wx = WEATHER_MUL[weatherMod.current(game).id] || 1;
+  const wx = (WEATHER_MUL[weatherMod.current(game).id] || 1) * (battleMod.isNight(game) ? 0.55 : 1);
   for (const a of shooters) {
     if (!a.alive) continue;
     let t = byId.get(a._shotAt);
@@ -135,7 +135,7 @@ function stepRanged(game, dt, hooks) {
 // --- 전장의 화살: 진짜로 날아간다 ----------------------------------------------
 // 일제 사격 한 번이 한 무리의 화살이다. 표적이 걷는 방향을 내다보고 쏘지만, 날아가는
 // 동안 방향을 틀면 빗나간다. 떨어진 자리에 누가 얼마나 빽빽이 서 있느냐가 피해를 정한다.
-const VOLLEY_SEC = 3.4;
+const VOLLEY_SEC = 3.0;
 function flightSec(type, D) { return (type === "archer" ? 1.1 + D * 0.17 : 0.32 + D * 0.09); }
 function shootVolley(game, a, t, use, wx, hooks) {
   const def = RANGED[a.type];

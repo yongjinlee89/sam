@@ -3,6 +3,7 @@
 const { generateMap, tileAt } = require("./map");
 const { findPath } = require("./pathfinding");
 const { resolveBattle, tileFootprint } = require("./combat");
+const spaceMod = require("./space");
 const { traceSupply } = require("./supply");
 const empireMod = require("./empire");
 const policyMod = require("./policy");
@@ -14,6 +15,9 @@ const battleMod = require("./battle");
 const physics = require("./physics");
 const rangedMod = require("./ranged");
 const valorMod = require("./valor");
+const tactics = require("./tactics");
+const condMod = require("./conditions");
+const fireMod = require("./fire");
 
 const SEC_PER_DAY = 60;
 
@@ -224,7 +228,7 @@ function pickRandomCapitals(cityList, n, minDist) {
   return picked;
 }
 
-function createGame({ width, height, factions, botDifficulty, mode }) {
+function createGame({ width, height, factions, botDifficulty, mode, deploy }) {
   const diff = ["easy", "normal", "hard", "brutal"].includes(botDifficulty) ? botDifficulty : "normal";
   // 전투 모드(會戰): 1대1, 작은 전장, 내정·외교 없음. 규칙 분기는 game.battle 로.
   const battle = mode === "battle";
@@ -294,13 +298,13 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
       for (const r of battleMod.ROSTER) {
         const pos = r.camp
           ? { x: cap.x, y: cap.y }
-          : battleMod.findOpenTile(map, cap.x + r.dx * dir, cap.y + r.dy, taken);
+          : battleMod.findOpenTile(map, cap.x + r.dx * dir, cap.y + r.dy * dir, taken);
         const a = makeArmy({
           id: newId(), ownerId: f.id, x: pos.x, y: pos.y,
           strength: Math.round(r.strength * mult), type: r.type, name: r.name,
         });
         a.supplyDays = 11; a.maxSupplyDays = 15;       // 짧은 회전 — 보급이 빨리 문제 된다
-        a.visionBase = r.type === "cavalry" ? 9 : 6;   // 기병은 척후를 겸한다
+        a.visionBase = r.type === "cavalry" ? 17 : 13;   // 기병은 척후를 겸한다
         a.facing = dir > 0 ? 0 : Math.PI;
         a.formation = r.camp ? "bangwon" : "eorin";
         a.battleRole = r.role;
@@ -379,8 +383,12 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
     empireMod.assignGeneral(game, a, battle && a.battleRole !== "guard" ? "attack" : "guard");
   }
 
+  if (battle && Math.random() < 0.5) armies.reverse();      // 같은 순간에 어느 편을 먼저 셈할지는 판마다 제비로 정한다
+  if (battle) tactics.init(game, !!deploy);
+
   game.tick = function (realMs) {
     if (game.won) return;
+    if (tactics.deploying(game)) { tactics.stepDeploy(game, realMs); return; }
     const dt = (realMs / 1000) * game.speed;
     if (dt <= 0) return;
     game.simTime += dt;
@@ -390,7 +398,7 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
 
     policyMod.processArmyPolicies(game);
     stepArmies(game, dt);
-    if (game.battle) physics.trackSpeed(game, dt);
+    if (game.battle) { if (game.phase !== "deploy") spaceMod.step(game, dt, (a) => { const p = findPath(game.map, { x: a.x, y: a.y }, a.path[a.path.length - 1]); if (p) a.path = p; }); physics.trackSpeed(game, dt); tactics.step(game, dt, applyArmyDamage); }
     stepSupply(game);
     stepCombat(game, dt);
     rangedMod.stepRanged(game, dt, { applyDamage: applyArmyDamage, pushEvent, stepFacing: formMod.stepFacing });
@@ -470,9 +478,9 @@ function createGame({ width, height, factions, botDifficulty, mode }) {
 function crowdedByFriend(game, a, x, y) {
   for (const b of game.armies) {
     if (b === a || !b.alive || b.ownerId !== a.ownerId || b.state === "retreat") continue;
-    if (b._lastCombatT == null || game.simTime - b._lastCombatT > 1.5) continue;
-    const d = Math.hypot(b.x - x, b.y - y);
-    if (d < (tileFootprint(a.strength) + tileFootprint(b.strength)) * 0.6 && d <= Math.hypot(b.x - a.x, b.y - a.y)) return true;
+    if (b.path && b.path.length && !(b._lastCombatT != null && game.simTime - b._lastCombatT < 1.5) && !(b._heldT != null && game.simTime - b._heldT < 1)) continue;
+    const o = spaceMod.overlap(game, a, x, y, b, b.x, b.y);
+    if (o > 0.3 && o >= spaceMod.overlap(game, a, a.x, a.y, b, b.x, b.y)) return true;
   }
   return false;
 }
@@ -480,6 +488,22 @@ function crowdedByFriend(game, a, x, y) {
 function widenLine(game, a) {
   if (a._widenT != null && game.simTime - a._widenT < 1.2) return;
   a._widenT = game.simTime;
+  // 앞이 아군으로 막혔으면 적의 옆으로 돌아 빈 면에 붙는다.
+  const aim = a.path[a.path.length - 1];
+  const foe = game.armies.filter((b) => b.alive && game.isHostile(a.ownerId, b.ownerId) && Math.hypot(b.x - aim.x, b.y - aim.y) < 4)
+    .sort((p, q) => Math.hypot(p.x - aim.x, p.y - aim.y) - Math.hypot(q.x - aim.x, q.y - aim.y))[0];
+  if (foe && !(a._flankT != null && game.simTime - a._flankT < 6)) {
+    a._flankT = game.simTime;
+    const R = physics.touchDist(game, a, foe) + 0.8, th = Math.atan2(a.y - foe.y, a.x - foe.x), us = game.armies.filter((b) => b !== a && b.alive && b.ownerId === a.ownerId && b.state !== "retreat");
+    for (const da of [0.4, 0.7, 1, 1.3, 1.6, 2, 2.4].flatMap((d) => (a._flankS === -1 ? [-d, d] : [d, -d]))) {
+      const x = Math.round(foe.x + Math.cos(th + da) * R), y = Math.round(foe.y + Math.sin(th + da) * R), t = tileAt(game.map, x, y);
+      if (!t || !(t.moveCost < 4) || us.some((b) => { const p = b._flank && b.path && b.path.length ? b._flank : b; return spaceMod.overlap(game, a, x, y, b, p.x, p.y) > 0.6; })) continue;
+      const go = findPath(game.map, { x: a.x, y: a.y }, { x, y }, { avoid: us.concat(foe).filter((b) => Math.hypot(b.x - a.x, b.y - a.y) < 14).map((b) => ({ x: b.x, y: b.y, r: 3, cost: 4 })) }), end = go && findPath(game.map, { x, y }, { x: foe.x, y: foe.y });
+      if (!end || go.length > 26) continue;
+      a._flank = { x, y }; a._flankS = Math.sign(da); a.path = go.concat(end); a.target = { x: foe.x, y: foe.y };
+      return;
+    }
+  }
   const goal = a.path[a.path.length - 1], cur = Math.hypot(goal.x - a.x, goal.y - a.y);
   let best = null, bestD = cur + 0.5;
   for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
@@ -604,6 +628,7 @@ function stepArmies(game, dt) {
         continue;
       }
       navCheck(a);
+      if (game.battle && tactics.frozen(game, a)) continue;
       if (rangedMod.holdsPosition(game, a)) continue;      // 사거리 확보 — 멈춰서 쏜다
       let remaining = dt;
       // Safety bound on tiles-per-tick. At high speed (e.g. 200×) a tick covers ~20 sim
@@ -621,6 +646,7 @@ function stepArmies(game, dt) {
           break;
         }
 
+        if (game.fire && fireMod.blocks(game, a, next.x, next.y, remaining)) { a.moveProgress = 0; break; }
         // 전투 모드: 전열이 맞닿으면 그 선에서 싸운다. 적진 속으로 걸어 들어가 겹치지 않는다.
         if (game.battle && a.state === "attack" && a._contactT != null && game.simTime - a._contactT < 0.6
             && Math.hypot(next.x - a._contactX, next.y - a._contactY) < Math.hypot(a.x - a._contactX, a.y - a._contactY)) {
@@ -628,10 +654,17 @@ function stepArmies(game, dt) {
           break;
         }
         // 싸우는 아군 등 뒤로 포개 들어가지 않는다 — 옆으로 돌아 전열을 넓히거나, 예비대로 기다린다.
-        if (game.battle && a.state === "attack" && crowdedByFriend(game, a, next.x, next.y)) {
-          a.moveProgress = 0;
-          widenLine(game, a);
-          break;
+        if (game.battle) {
+          const g = spaceMod.gate(game, a, next);
+          if (g !== "go") {
+            a.moveProgress = 0; a._heldT = game.simTime;
+            if (g === "side") widenLine(game, a);
+            else if (g === "stop") a.path = [];
+            else if (g === "round") spaceMod.detour(game, a);
+            else if ((a._waitS = (a._waitS || 0) + remaining) > 20) { a._waitS = 0; a._passUntil = game.simTime + 4; }      // 서로 기다리다 굳지 않게
+            break;
+          }
+          a._waitS = 0;
         }
 
         const sizePenalty = 1 + Math.log10(Math.max(100, a.strength) / 1000) * 0.25;
@@ -639,7 +672,7 @@ function stepArmies(game, dt) {
         // Tournament data showed cavalry was border-line vs. its 3.4× gold cost;
         // the mobility edge now meaningfully cuts march+pursuit time, making the
         // gold premium worth paying for shock/conquer roles.
-        const cavBonus = (a.type === "cavalry" ? 0.50 : 1.0) * (valorMod.isCharging(game, a) ? 0.72 : 1);
+        const cavBonus = (a.type === "cavalry" ? 0.50 : 1.0) * (valorMod.isCharging(game, a) ? 0.72 : 1) * (game.battle ? tactics.slowMul(game, a) : 1);
         const stateMod = a.state === "retreat" ? 0.8 : 1.0;
         const fatigueDrag = 1 + (a.fatigue / 100) * 0.4;
         const supplyDrag = a.supplyDays < 0 ? 1.5 : 1.0;
@@ -793,7 +826,7 @@ function stepCombat(game, dt) {
   const engagedBy = new Map(); // army index → count of enemies engaging it
   for (let i = 0; i < armies.length; i++) {
     const A = armies[i];
-    const reach = Math.ceil(tileFootprint(A.strength) + maxFoot);
+    const reach = game.battle ? 16 : Math.ceil(tileFootprint(A.strength) + maxFoot);
     const cx0 = Math.floor((A.x - reach) / GRID_CELL), cx1 = Math.floor((A.x + reach) / GRID_CELL);
     const cy0 = Math.floor((A.y - reach) / GRID_CELL), cy1 = Math.floor((A.y + reach) / GRID_CELL);
     for (let cy = cy0; cy <= cy1; cy++) {
@@ -805,10 +838,12 @@ function stepCombat(game, dt) {
           const B = armies[j];
           // 휴전/동맹 중인 세력끼리는 접촉해도 교전하지 않는다.
           if (!game.isHostile(A.ownerId, B.ownerId)) continue;
-          const d = withHeight(game, A, B, distance(A, B));
-          const eng = engagementDistance(A, B);
+          // 전장: 두 대열의 앞줄이 실제로 맞닿아야 싸운다.
+          const front = game.battle ? Math.max(1.5, physics.touchDist(game, A, B)) : 0;
+          const d = withHeight(game, A, B, front ? Math.hypot(A.x - B.x, A.y - B.y) : distance(A, B));
+          const eng = front ? front + 1 : engagementDistance(A, B);
           if (d > eng) continue;
-          if (d <= Math.max(2, eng - 1)) {      // 전열 접촉
+          if (front ? d <= front + 0.3 : d <= Math.max(2, eng - 1)) {      // 전열 접촉
             A._contactT = B._contactT = game.simTime;
             A._contactX = B.x; A._contactY = B.y; B._contactX = A.x; B._contactY = A.y;
           }
@@ -821,6 +856,8 @@ function stepCombat(game, dt) {
   }
 
   const contacts = game.battle ? physics.stepContacts(game, armies, pairs, dt) : null;
+  if (contacts) condMod.stepEnclose(armies, pairs, contacts);
+  if (contacts) pairs.forEach(([i, j], n) => { if (contacts[n].t0 === game.simTime) tactics.onContact(game, armies[i], armies[j], applyArmyDamage); });
   let pairNo = -1;
   for (const [i, j] of pairs) {
     pairNo++;
@@ -883,7 +920,7 @@ function stepCombat(game, dt) {
       }
       // 급습(急襲): 첫 접촉이 측면·배후로 들어왔거나, 숲에서 튀어나왔거나, 행군/축성
       // 중인 부대를 덮쳤다면 — 전열을 갖추기도 전에 맞은 것이다. 사기 충격 + 즉시 피해.
-      if (defFresh && result.sector) {
+      if (!game.battle && defFresh && result.sector) {          // (전투 모드의 기습은 tactics.js)
         const fromWoods = tileAt(game.map, attacker.x, attacker.y)?.id === "forest";
         const caughtOff = defender.state === "march" || defender.state === "build";
         if (result.sector !== "front" || fromWoods || caughtOff) {
@@ -906,8 +943,9 @@ function stepCombat(game, dt) {
       }
 
       // Apply float losses with per-unit accumulators (small per-tick losses build up correctly).
-      const aDealt = applyArmyDamage(attacker, result.attLoss * valorMod.damageMul(game, defender, attacker));
-      const dDealt = applyArmyDamage(defender, result.defLoss * valorMod.damageMul(game, attacker, defender));
+      const boost = (src, dst, raw) => (contacts ? tactics.capLoss(dst, raw * tactics.damageMul(game, src, dst), dt) : raw);
+      const aDealt = applyArmyDamage(attacker, boost(defender, attacker, result.attLoss * valorMod.damageMul(game, defender, attacker)));
+      const dDealt = applyArmyDamage(defender, boost(attacker, defender, result.defLoss * valorMod.damageMul(game, attacker, defender)));
 
       // Grudge accumulation — both sides remember who hit them. Bots use this to
       // mark "원수" 세력 and prioritize their cities for retaliation. Damage value
@@ -1009,7 +1047,7 @@ function stepDailyTick(game) {
   for (const a of game.armies) {
     if (!a.alive) continue;
     const onHomeNode = game.supplyNodes.find((n) => n.ownerId === a.ownerId
-      && (game.battle ? Math.max(Math.abs(n.x - a.x), Math.abs(n.y - a.y)) <= 2 : n.x === a.x && n.y === a.y));      // 전장: 진영 둘레에서 쉬면 된다
+      && (game.battle ? Math.max(Math.abs(n.x - a.x), Math.abs(n.y - a.y)) <= 9 : n.x === a.x && n.y === a.y));      // 전장: 진영 둘레에서 쉬면 된다
     if (!onHomeNode) {
       // Marching/fighting armies eat through their pack rations faster than parked ones.
       // Winter campaigns burn supplies 30% faster (heating, spoilage, foraging fails).
@@ -1122,7 +1160,13 @@ function applyOrder(game, playerId, order) {
   if (game.battle && /^(city:|empire:|diplo:)/.test(String(order.type))) {
     return { ok: false, msg: "전투 모드에서는 사용할 수 없습니다" };
   }
+  if (tactics.deploying(game) && order.type !== "tactic" && order.type !== "formation") {
+    if (order.type === "move" || order.type === "attack") return tactics.place(game, playerId, order);
+    return { ok: false, msg: "포진 중에는 배치와 진형만 바꿀 수 있습니다" };
+  }
+  if (game.battle && order.armyId && /^(move|attack|defend|retreat|build)$/.test(order.type)) { const u = ownArmy(game, playerId, order.armyId); if (u) { u._ring = null; u._resume = null; } }
   switch (order.type) {
+    case "tactic": return tactics.applyTactic(game, playerId, order);
     case "move": return orderMove(game, playerId, order);
     case "attack": return orderAttack(game, playerId, order);
     case "defend": return orderDefend(game, playerId, order);
@@ -1172,7 +1216,11 @@ function orderMove(game, playerId, { armyId, x, y }) {
   let goal = { x: Math.round(x), y: Math.round(y) };
   let path = findPath(game.map, { x: a.x, y: a.y }, goal);
   if (!path) return;
-  if (game.battle && path.length) { path = battleMod.queueInPass(game, a, path); goal = path[path.length - 1]; }
+  if (game.battle && path.length) {
+    const spot = battleMod.isPass(game.map, goal.x, goal.y) ? goal : spaceMod.freeSpot(game, a, goal);
+    if (spot !== goal) { const p = findPath(game.map, { x: a.x, y: a.y }, spot); if (p) { path = p; goal = spot; } }
+    if (path.length) { path = battleMod.queueInPass(game, a, path); goal = path[path.length - 1]; }
+  }
   a.path = path; a.moveProgress = 0; a.target = goal; a.state = "march";
   if (path.length) a.facing = Math.atan2(path[0].y - a.y, path[0].x - a.x);
   policyMod.bumpToManual(a);
@@ -1192,7 +1240,7 @@ function orderAttack(game, playerId, { armyId, targetArmyId, x, y }) {
   const a = ownArmy(game, playerId, armyId); if (!a) return;
   let goal = null;
   if (targetArmyId) {
-    const t = game.armies.find((aa) => aa.id === targetArmyId && aa.alive);
+    const t = game.armies.find((aa) => aa.id === targetArmyId && aa.alive) || (game.tac && game.tac.decoys.find((d) => d.id === targetArmyId));
     if (t) goal = { x: t.x, y: t.y };
   } else if (Number.isFinite(x) && Number.isFinite(y)) {
     goal = { x: Math.round(x), y: Math.round(y) };
@@ -1485,7 +1533,7 @@ function buildView(game, playerId, includeTiles) {
   // Local army/city/spy vision still applies on top — gives detail in foreign territory
   // (army marching through enemy land) and slight halo around our cities.
   // 안개·폭풍우는 이 국지 시야를 직접 깎는다 (영지 시야는 그대로 — 자기 땅은 안다).
-  const visionMul = weatherMod.current(game).visionMul;
+  const visionMul = game.battle ? battleMod.dim(game) : weatherMod.current(game).visionMul;
   // 동맹은 시야를 공유한다. 휴전만으로는 공유하지 않는다 — 동맹의 실질 보상.
   const shareVision = (ownerId) => ownerId === playerId || diploMod.areAllied(game, playerId, ownerId);
   for (const a of game.armies) {
@@ -1497,7 +1545,7 @@ function buildView(game, playerId, includeTiles) {
   const ownCities = [];
   for (const c of game.cities) {
     if (!c.ownerId || !shareVision(c.ownerId)) continue;
-    const cityVis = game.battle ? (c.isCapital ? 9 : 6) : empireMod.cityVisionRadius(c);
+    const cityVis = game.battle ? battleMod.citySight(c) : empireMod.cityVisionRadius(c);
     fillCircle(vis, w, h, c.x, c.y, Math.max(2, Math.round(cityVis * visionMul)), 2);
     if (c.ownerId === playerId) ownCities.push(c);
   }
@@ -1523,6 +1571,9 @@ function buildView(game, playerId, includeTiles) {
       armiesView.push(serializeArmy(a, false, game, playerId, ownCoords));
     }
   }
+
+  // 허수아비: 적의 눈에는 진짜 부대다.
+  if (game.tac) for (const d of game.tac.decoys) if (d.ownerId !== playerId && vis[d.y * w + d.x] === 2) armiesView.push(serializeArmy(d, false, game, playerId, null));
 
   // City view: own + visible (in fog).
   const citiesView = [];
@@ -1655,7 +1706,9 @@ function buildView(game, playerId, includeTiles) {
     diplo: diploMod.diploView(game, playerId),
     // 매복은 건 쪽에게만 보인다 — 적에게 노출되면 함정이 아니다.
     ambushes: stratMod.ambushView(game, playerId),
-    stratagems: stratMod.STRATAGEMS,
+    tac: game.battle ? tactics.view(game, playerId) : null,
+    fire: fireMod.view(game),
+    stratagems: game.battle && game.fire ? Object.assign({}, stratMod.STRATAGEMS, { fire: fireMod.ORDER }) : stratMod.STRATAGEMS,
     formations: formMod.FORMATIONS,
     mode: game.mode,
     youEliminated: !!game.eliminated[playerId],
@@ -1688,6 +1741,11 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       inCombat,
       shot: rangedMod.firing(game, a), vol: a._volN,
       touch: game.battle && inCombat ? [Math.round((a._touch || 0) * 2) / 2, Math.round((a._cover || 0) * 20) * 5, physics.pinned(game, a) ? 1 : 0] : null,
+      shock: Math.round((a._shk || 0) * 10) / 10,
+      coh: Math.round((a.coh == null ? 100 : a.coh) / 5) * 5, enc: a._encN || 0,
+      blaze: Math.round((a._blaze || 0) * 10) / 10,
+      cond: game.battle ? tactics.conditions(game, a) : null,
+      lurk: !!a.lurk, cover: !!(game.battle && battleMod.inCover(game, a)), feintAt: a._feintAt || 0,
       charging: valorMod.isCharging(game, a),
       chargeAt: a._chargeAt || 0,
       ammo: rangedMod.isRanged(a) ? Math.round(a.ammo == null ? 100 : a.ammo) : undefined,
@@ -1722,7 +1780,9 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
     trail: a.trail ? a.trail.slice(0, 6) : [],
     moveProgress: +a.moveProgress.toFixed(2),
     inCombat,
-    charging: valorMod.isCharging(game, a),
+    coh: Math.round((a.coh == null ? 100 : a.coh) / 5) * 5, enc: a._encN || 0,
+    blaze: Math.round((a._blaze || 0) * 10) / 10,
+    charging: valorMod.isCharging(game, a), shock: Math.round((a._shk || 0) * 10) / 10,
     shot: rangedMod.firing(game, a), vol: a._volN,
     general: a.generalName || null,
   };
@@ -1793,7 +1853,7 @@ const KEYFRAME_MS = 60 * 1000;
 // 항상 실어 보내는 값들. 전부 스칼라라 크기가 무시할 수준이다.
 const ALWAYS_KEYS = ["you", "day", "simTime", "speed", "won", "youEliminated"];
 // 통째로 비교해서 바뀌었을 때만 보내는 섹션.
-const SECTION_KEYS = ["factions", "supplyNodes", "spies", "weather", "season", "ambushes", "forces", "report"];
+const SECTION_KEYS = ["factions", "supplyNodes", "spies", "weather", "season", "ambushes", "forces", "report", "tac", "fire"];
 
 // 구조 비교. 참조가 같거나 내용이 같으면 true. 새로 만든 객체를 비교하므로
 // 할당 없이 재귀 비교하는 편이 JSON.stringify 보다 싸다.
@@ -1904,6 +1964,7 @@ function diffView(game, playerId, view, isFirst) {
     // full: 클라이언트 캐시를 통째로 교체한다. 지도 타일은 최초 1회만 포함된다.
     Object.assign(out, view);
     out.full = true;
+    if (game.fire) out.scorch = fireMod.scorch(game);
     for (const k of SECTION_KEYS) w.sections[k] = view[k];
     w.sections.stratagems = view.stratagems;
     w.sections.empire = view.empire;

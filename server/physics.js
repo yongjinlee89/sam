@@ -12,9 +12,9 @@
 
 const { tileAt } = require("./map");
 
-const SP = { inf: [0.083, 0.081], cav: [0.183, 0.098] };   // 한 사람이 차지하는 앞뒤·좌우 (대 사이 틈 포함, 화면과 같은 값)
-const MEN_PER_TILE = 225;      // 접촉선 1타일에서 번갈아 싸우는 인원
-const L_REF = 6;               // 기준 접촉 폭 (보병 3천의 정면)
+const SP = { inf: [0.0664, 0.0648], cav: [0.1464, 0.0784] };   // 한 사람이 차지하는 앞뒤·좌우 (대 사이 틈 포함, 화면과 같은 값)
+const MEN_PER_TILE = 281;      // 접촉선 1타일에서 번갈아 싸우는 인원
+const L_REF = 4.8;             // 기준 접촉 폭 (보병 3천의 정면)
 const MAX_SLOPE = 1.15;        // 이보다 가파르면 절벽 — 사람이 대열을 이뤄 설 수 없다
 
 // 진형이 차지하는 [폭, 깊이]
@@ -33,6 +33,23 @@ function extent(a, th) {
   return [Math.hypot(w * c, d * s), Math.hypot(d * c, w * s)];
 }
 const perimeter = (a) => { const [w, d] = dims(a); return 1.75 * (w + d); };
+
+// 거점을 지키고 선 부대는 울타리 바깥을 고리처럼 두른다 (화면의 배치와 같은 크기).
+function homeOf(game, a, x = a.x, y = a.y) {
+  const c = game.cityAt(x, y); return c && c.ownerId === a.ownerId && !(a.path && a.path.length && a.state !== "defend" && a.state !== "fortified") ? c : null;
+}
+// th 방향으로 대열이 뻗은 길이 (가운데에서 앞줄까지)
+function half(game, a, th, x, y) {
+  const c = homeOf(game, a, x, y);
+  if (!c) return extent(a, th)[1] / 2;
+  const r0 = (c.isCapital ? 2.2 : 1) * 1.45 + 0.1;
+  return Math.sqrt(r0 * r0 + a.strength * (a.type === "cavalry" ? 0.0085 : 0.0032) / Math.PI * 1.05);
+}
+// 두 부대의 앞줄이 맞닿는 거리 (가운데에서 가운데까지)
+function touchDist(game, a, b) {
+  const th = Math.atan2(b.y - a.y, b.x - a.x);
+  return half(game, a, th) + half(game, b, th);
+}
 
 const elev = (m, x, y) => (m.elev ? m.elev[y * m.width + x] : 0);
 const passable = (m, x, y) => { const t = tileAt(m, x, y); return !!t && isFinite(t.moveCost); };
@@ -90,7 +107,7 @@ function stepContacts(game, armies, pairs, dt) {
       c.imp[B.id] = Math.min(1.6, vb / 0.75 * (1 + Math.max(-0.4, Math.min(0.5, -drop * 0.25))));
     }
     // 흘러 퍼지는 속도: 빠른 병종일수록, 뒤에 남은 병력이 많을수록 빨리 넓어진다.
-    const v = (A.type === "cavalry" || B.type === "cavalry" ? 0.55 : 0.34) * (1 + Math.min(1, Math.abs(wa - wb) / 6));
+    const v = (A.type === "cavalry" || B.type === "cavalry" ? 0.44 : 0.27) * (1 + Math.min(1, Math.abs(wa - wb) / 6));
     c.L = c.L > full ? Math.max(full, c.L - 0.8 * dt) : Math.min(full, c.L + v * dt);
     c.th = th; c.room = room;
     now.set(key, c); out.push(c);
@@ -109,7 +126,7 @@ function stepContacts(game, armies, pairs, dt) {
 const engaged = (L, total) => MEN_PER_TILE * L * Math.max(0.55, Math.min(1.9, Math.pow(Math.max(L, total || 0) / L_REF, 0.5)));
 // 감싸인 쪽이 더 입는 피해 / 너무 조여 못 휘두르는 정도
 function crush(u) {
-  const c = u._cover || 0, k = u.formation === "bangwon" ? 0.45 : 1;
+  const c = u._cover || 0, k = u.formation === "bangwon" ? 0.6 : 1;
   return { take: 1 + 1.5 * Math.pow(Math.max(0, c - 0.28), 1.25) * k, deal: 1 - 0.55 * Math.max(0, (c - 0.55) / 0.45) * k };
 }
 
@@ -118,7 +135,7 @@ function pressure(game, u, foe, c, charging) {
   const age = game.simTime - c.t0, imp = age < 6 ? (c.imp[u.id] || 0) * (u.type === "cavalry" ? 0.9 : 0.35) : 0;
   const drop = elev(game.map, u.x, u.y) - elev(game.map, foe.x, foe.y);
   return Math.pow(Math.max(1, u.strength), 0.5) * (0.4 + u.morale / 100) * (1 - u.fatigue / 100 * 0.35) * (PUSH[u.formation] || 1)
-    * (u.state === "attack" ? 1.15 : u.state === "fortified" ? 1.5 : 1) * (charging ? 1.35 : 1) * (1 + imp)
+    * (u.state === "attack" ? 1.15 : u.state === "fortified" ? 1.5 : 1) * (charging ? 1.35 : 1) * (1 + imp) * (1 - Math.min(0.5, 0.45 * (u._shk || 0))) * (0.55 + 0.45 * Math.min(1, (u.coh == null ? 100 : u.coh) / 75))
     * (1 + Math.max(-0.35, Math.min(0.45, drop * 0.18))) * (u.type === "archer" || u.type === "crossbow" ? 0.7 : 1);
 }
 
@@ -171,4 +188,4 @@ function stepEffort(map, x0, y0, x1, y1, moveCost) {
   return rough * Math.hypot(plan, dh) * slopeEffort(dh, plan, map.steep ? map.steep[y1 * w + x1] : 0);
 }
 
-module.exports = { stepEffort, dims, extent, perimeter, openWidth, trackSpeed, stepContacts, engaged, crush, stepPush, pinned, pressure, slopeEffort, MAX_SLOPE, MEN_PER_TILE, L_REF };
+module.exports = { stepEffort, homeOf, half, touchDist, dims, extent, perimeter, openWidth, trackSpeed, stepContacts, engaged, crush, stepPush, pinned, pressure, slopeEffort, MAX_SLOPE, MEN_PER_TILE, L_REF };
