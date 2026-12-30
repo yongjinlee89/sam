@@ -764,7 +764,7 @@ console.log("\n=== 전투 모드 ===");
   // 전송: 바뀐 끝만 이어 붙인 화면이 서버의 원본과 늘 같다 (클라이언트 코드를 그대로 불러 확인).
   {
     const src = require("fs").readFileSync(require("path").join(__dirname, "../public/js/client.js"), "utf8").replace(/\r\n/g, "\n");
-    const load = new Function("state", src.slice(src.indexOf("function decodeVis"), src.indexOf('state.socket.on("game:state"')) + "\nreturn { decodeVis, mergeSnapshot };");
+    const load = new Function("state", src.slice(src.indexOf("function decodeVis"), src.indexOf('state.socket.on("game:z"')) + "\nreturn { decodeVis, mergeSnapshot };");
     const q = mk(), st = { gameView: null }, C = load(st); let bad = 0, small = 0;
     for (const a of q.armies) if (a.ownerId === "p1" && a.battleRole !== "guard") applyOrder(q, "p1", { type: "move", armyId: a.id, x: 60, y: 50 });
     for (let i = 0; i < 400; i++) {
@@ -780,6 +780,21 @@ console.log("\n=== 전투 모드 ===");
     q.resetWireFor("p1"); q.viewFor("p1", true); let fresh = 0;
     for (let i = 0; i < 100; i++) { q.tick(100); const d = q.viewFor("p1", true); if (d && ((d.vis && d.vis[0] === 2) || (d.armies || []).some((a) => a.pathD || a.trailD))) fresh++; }
     check("새로고침하지 않은 옛 화면에는 예전 형식으로 보낸다", fresh === 0);
+  }
+
+  // 전송 압축: 서버가 줄인 것을 화면이 그대로 되살린다 (지도·시야 같은 이진 자료 포함).
+  {
+    const pack = require("../server/wire").writer(), unpack = require("../public/js/wire").reader(), q = mk();
+    const plain = (x) => JSON.stringify(x, (k, v) => (v && v.type === "Buffer" ? v.data : v instanceof Uint8Array ? Array.from(v) : v));
+    let bad = 0, raw = 0, sent = 0, n = 0;
+    for (const a of q.armies) if (a.ownerId === "p1" && a.battleRole !== "guard") applyOrder(q, "p1", { type: "move", armyId: a.id, x: 60, y: 50 });
+    for (let i = 0; i < 400; i++) {
+      q.tick(100); const d = q.viewFor("p1"); if (!d) continue;
+      const z = pack(d), back = unpack(z); if (plain(back) !== plain(d)) bad++;
+      if (n++) { raw += JSON.stringify({ ...d, vis: 0 }).length; sent += z.length; }
+    }
+    check("압축해 보낸 화면이 원본과 똑같다", bad === 0 && n > 50, `어긋남 ${bad}/${n}`);
+    check("압축하면 절반도 안 된다", sent < raw * 0.5, `${raw} → ${sent}`);
   }
 
   // 좁은 길목: 여러 부대를 한 점에 보내도 포개지지 않고 줄지어 선다.

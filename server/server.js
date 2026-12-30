@@ -4,6 +4,7 @@ const path = require("path");
 const http = require("http");
 const fs = require("fs");
 const crypto = require("crypto");
+const wire = require("./wire");
 const express = require("express");
 const { Server } = require("socket.io");
 
@@ -87,7 +88,18 @@ const rooms = new Map(); // roomId -> { id, players: [{id,name,faction,ready,soc
 const socketRoom = new Map(); // socketId -> roomId
 
 // 배포 뒤에도 새로고침하지 않은 탭: 새 델타 형식을 모르므로 예전 형식으로 보낸다.
-const oldTab = (sock) => sock.handshake.query.wire !== "2";
+const wireOf = (sock) => +sock.handshake.query.wire || 1;
+const oldTab = (sock) => wireOf(sock) < 2;
+
+// 스냅샷 보내기. 형식 3 을 아는 화면에는 직접 압축해서 보낸다 (server/wire.js) —
+// 배포 환경의 중계 서버가 웹소켓 압축을 떼어 버리기 때문이다. 사전이 이어지므로
+// 연결마다 압축기 하나를 두고, 만든 순서대로 빠짐없이 보내야 한다.
+function sendState(sock, view) {
+  if (!view) return;
+  if (wireOf(sock) < 3) return sock.emit("game:state", view);
+  if (!sock.data.pack) sock.data.pack = wire.writer();
+  sock.compress(false).emit("game:z", sock.data.pack(view));
+}
 
 function publicRoomList() {
   return Array.from(rooms.values()).map((r) => ({
@@ -278,7 +290,7 @@ function startGame(room) {
         // viewFor 는 델타를 돌려주고, 바뀐 게 없으면 null 이다 — 일시정지 중이거나
         // 아무 일도 없는 틱에서는 아예 보내지 않는다.
         const delta = room.game.viewFor(p.id, oldTab(sock));
-        if (delta) sock.emit("game:state", delta);
+        sendState(sock, delta);
       }
     }
 
@@ -293,7 +305,7 @@ function startGame(room) {
         if (!sock) continue;
         room.game.resetWireFor(p.id);
         const finalView = room.game.viewFor(p.id, oldTab(sock));
-        if (finalView) sock.emit("game:state", finalView);
+        sendState(sock, finalView);
       }
     }
   }, TICK_MS);
@@ -523,7 +535,7 @@ io.on("connection", (socket) => {
       // 영원히 빈 화면이 된다.
       room.game.resetWireFor(player.id);
       socket.emit("game:start", { roomId });
-      socket.emit("game:state", room.game.viewFor(player.id, oldTab(socket)));
+      sendState(socket, room.game.viewFor(player.id, oldTab(socket)));
     }
   });
 

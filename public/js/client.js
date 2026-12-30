@@ -8,7 +8,7 @@ const state = window.SAM;
 state.socket = io({
   // 처음부터 웹소켓으로 붙는다. 롱폴링은 메시지마다 HTTP 헤더가 붙어 무겁다.
   transports: ["websocket"],
-  query: { wire: "2" },          // 이 화면이 읽을 줄 아는 전송 형식 (server.js oldTab)
+  query: { wire: "3" },          // 이 화면이 읽을 줄 아는 전송 형식 (server.js oldTab)
   reconnection: true,
   reconnectionDelay: 800,
   reconnectionDelayMax: 4000,
@@ -48,8 +48,10 @@ state.factions = [];
 state.lastMyArmies = [];
 
 // Lobby + reconnection resume
+let unpack = null;             // 압축 사전은 연결마다 새로 시작한다 (wire.js)
 state.socket.on("connect", () => {
   everConnected = true;
+  unpack = window.SAMWire.reader();
   // Persist name in localStorage
   const saved = localStorage.getItem("sam.name");
   if (saved) document.getElementById("name").value = saved;
@@ -226,6 +228,21 @@ function mergeSnapshot(msg) {
   }
   return v;
 }
+
+// 압축해서 온 스냅샷을 풀어 game:state 로 넘긴다. 풀지 못하면 사전이 어긋난 것이라
+// 이어서 받을 수 없다 — 압축하지 않는 형식으로 다시 접속해 처음부터 받는다.
+state.socket.on("game:z", (data) => {
+  if (!unpack) return;
+  let msg;
+  try { msg = unpack(data); } catch (e) {
+    console.warn("전송 압축을 풀지 못해 다시 접속합니다:", e);
+    unpack = null;
+    state.socket.io.opts.query = { wire: "2" };
+    state.socket.disconnect().connect();
+    return;
+  }
+  for (const f of state.socket.listeners("game:state")) f(msg);
+});
 
 state.socket.on("game:state", (msg) => {
   // 내 것이 아닌 스냅샷은 버린다. 이전 방의 tick 루프가 아직 살아 있으면 서로
