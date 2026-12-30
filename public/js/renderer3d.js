@@ -109,7 +109,7 @@ resize();
 
 // --- 월드 상태 --------------------------------------------------------------
 let world = null;   // { key, geo, heights, gw, gh, w, h }
-const armyPool = new Map();   // armyId → { group, inst, sig, ring, cur }
+const armyPool = state.__pool3d = new Map();   // armyId → { group, inst, sig, ring, cur }
 const cityPool = new Map();   // cityId → { group, sig }
 const cityRadius = new Map(); // "x,y" → 성곽 반경 (주둔 부대 배치용)
 let fogTex = null, terrTex = null, baseTex = null;
@@ -741,7 +741,7 @@ function buildArmy(a, n, garrisonR, glyph, prev) {
     const pz = z + (h2 - 0.5) * D.z * 0.5 + block * Math.round(z / (D.z * 12)) * D.z * 1.8;
     ext = Math.max(ext, Math.hypot(px, pz));
     // 주둔 고리는 바깥을 본다; 대열은 정면(+x)을 본다.
-    return { x: px, z: pz, jit: (h2 - 0.5) * 0.018, yaw: garrisonR ? -Math.atan2(pz, px) : (h1 - 0.5) * 0.2, sc: (cav ? CAV_H : INF_H) * (0.92 + h2 * 0.16) };
+    return { x: px, z: pz, jit: (h2 - 0.5) * 0.018, h1, h2, yaw: garrisonR ? -Math.atan2(pz, px) : (h1 - 0.5) * 0.2, sc: (cav ? CAV_H : INF_H) * (0.92 + h2 * 0.16) };
   });
 
   // 군기: 대열 한가운데. 천에 장수의 성을 쓴다.
@@ -766,7 +766,15 @@ function buildArmy(a, n, garrisonR, glyph, prev) {
   };
   // 병사별 현재 위치. 다시 짜는 대열은 서 있던 자리에서 이어 걷는다.
   const cx = new Float32Array(pts.length).fill(NaN), cz = new Float32Array(pts.length).fill(NaN);
-  if (prev && prev.cx) { const m = Math.min(pts.length, prev.cx.length); cx.set(prev.cx.subarray(0, m)); cz.set(prev.cz.subarray(0, m)); }
+  const cf = new Float32Array(pts.length).fill(NaN), cv = new Float32Array(pts.length);     // 바라보는 방향, 걷는 정도
+  if (prev && prev.cx) { const m = Math.min(pts.length, prev.n); cx.set(prev.cx.subarray(0, m)); cz.set(prev.cz.subarray(0, m)); cf.set(prev.cf.subarray(0, m)); }
+  // 바로 뒷사람: 앞줄이 쓰러지면 그 자리를 메우러 한 걸음씩 나온다.
+  const behind = new Int32Array(pts.length).fill(-1);
+  if (!garrisonR) {
+    const D = cav ? DIM.cav : DIM.inf, at = new Map(), K = (x, z) => Math.round(x / D.x) * 4096 + Math.round(z / D.z);
+    raw.forEach(([x, z], i) => at.set(K(x, z), i));
+    raw.forEach(([x, z], i) => { for (const o of [0, 1, -1]) { const j = at.get(K(x - D.x, z + o * D.z * 0.6)); if (j > i) { behind[i] = j; break; } } });
+  }
   // 방향별로 대열이 뻗은 길이 (겹침 해소용) — 매 프레임 수천 명을 훑지 않도록 미리 잰다.
   const sup = new Float32Array(32);
   for (let k = 0; k < 32; k++) {
@@ -774,7 +782,7 @@ function buildArmy(a, n, garrisonR, glyph, prev) {
     for (const p of pts) { const d = p.x * cx + p.z * sz; if (d > sup[k]) sup[k] = d; }
   }
   return { group: g, inst, ghost, pen, sup, n: pts.length, hi: null, lod: 0, sm, std, pts, ext, cav, owner: a.ownerId, ring: mkRing(hex), sel: mkRing(0xffe9a0), poseKey: "",
-    cx, cz, fold: false, settled: false, shuffle: 0,
+    cx, cz, cf, cv, behind, mk: 0, front: 0, born: performance.now(), rematch: !!prev, fold: false, settled: false, shuffle: 0,
     hist: [], speed: 0, ox: 0, oz: 0, hex, type: a.type, fx: 1, fz: 0, foeK: 0, volley: Math.random() * 1.7 };
 }
 function freeArmy(e, keepMat) {
@@ -809,7 +817,7 @@ function updateFold(e, now) {
   }
   const want = tileKind(e.bx, e.bz) === "mountain" || bad / m > (e.fold ? 0.01 : 0.04);
   if (want === e.fold || (!want && now - (e.foldSince || 0) < 1200)) return;
-  e.fold = want; e.foldSince = now; e.settled = false;
+  e.fold = want; e.foldSince = now; e.settled = false; e.rematch = true;
 }
 
 // 길(머리 → 지나온 자취)을 촘촘히 훑어 지점마다 좌우 여유 폭과 누적 넓이를 잰다.
@@ -883,19 +891,72 @@ function sampleGround(x, y) {
 }
 const WADE = -0.22 - INF_H * 0.42;
 
+// 60fps 기준 비율 k 를 실제 프레임 시간에 맞춘다 — 느린 화면에서도 같은 빠르기로 움직인다.
+let fDt = 1 / 60;
+const ease = (k) => 1 - Math.pow(1 - k, fDt * 60);
+const TX = new Float32Array(MAX_SOLDIERS + 64), TZ = new Float32Array(MAX_SOLDIERS + 64), TF = new Float32Array(MAX_SOLDIERS + 64), TW = new Float32Array(MAX_SOLDIERS + 64);
+const _A = new Float32Array(MAX_SOLDIERS + 64), _B = new Float32Array(MAX_SOLDIERS + 64), FB = new Float32Array(160);
+
+// 자리 새로 배정: 진형이 바뀌거나 크게 방향을 틀면, 판자처럼 통째로 돌지 않고
+// 저마다 가장 가까운 빈자리로 간다. (앞뒤로 줄을 세워 자르고, 줄 안에서 좌우로 맞춘다)
+function reassign(e, n, dx, dz) {
+  const rows = Math.max(1, Math.round(Math.sqrt(n))), per = Math.ceil(n / rows);
+  const order = (X, Z) => {
+    const id = new Array(n);
+    for (let i = 0; i < n; i++) { id[i] = i; _A[i] = -(X[i] * dx + Z[i] * dz); _B[i] = -X[i] * dz + Z[i] * dx; }
+    id.sort((p, q) => _A[p] - _A[q]);
+    const out = [];
+    for (let r = 0; r < n; r += per) out.push(...id.slice(r, r + per).sort((p, q) => _B[p] - _B[q]));
+    return out;
+  };
+  for (let i = 0; i < n; i++) if (!(e.cx[i] === e.cx[i])) { e.cx[i] = TX[i]; e.cz[i] = TZ[i]; e.cf[i] = TF[i]; }
+  const slot = order(TX, TZ), man = order(e.cx, e.cz);
+  const x = e.cx.slice(0, n), z = e.cz.slice(0, n), f = e.cf.slice(0, n);
+  for (let k = 0; k < n; k++) { const s = slot[k], m = man[k]; e.cx[s] = x[m]; e.cz[s] = z[m]; e.cf[s] = f[m]; }
+}
+
+// 전사: 그 자리에 쓰러지고, 바로 뒷사람들이 한 칸씩 나와 메운다.
+function fell(e, lost, melee) {
+  const c = Math.cos(e.cur || 0), s = Math.sin(e.cur || 0), chain = lost <= 400;
+  let shown = 0;
+  for (let k = 0; k < lost && e.n > 1; k++) {
+    let q = (Math.random() * e.n) | 0;
+    if (melee) {
+      let bd = -1e9;
+      for (let t = 0; t < 16; t++) {
+        const w = (Math.random() * e.n) | 0, d = (e.cx[w] - e.x) * e.fx + (e.cz[w] - e.z) * e.fz + Math.random() * 0.15;
+        if (d > bd) { bd = d; q = w; }
+      }
+    }
+    if (fx && e.group.visible && shown < 45 && (lost < 8 || k % 2 === 0) && e.cx[q] === e.cx[q]) { shown++; fx.fallen(e.hex, e.type, e.cx[q], e.cz[q], -(e.cf[q] || 0)); }
+    const last = e.n - 1;
+    if (chain) {
+      let a = q;
+      for (let t = 0; t < 200; t++) { const b = e.behind[a]; if (b < 0 || b >= last) break; e.cx[a] = e.cx[b]; e.cz[a] = e.cz[b]; e.cf[a] = e.cf[b]; a = b; }
+      if (a !== last) {
+        if (e.garrison) { e.cx[a] = e.x + (e.cx[a] - e.x) * 0.8; e.cz[a] = e.z + (e.cz[a] - e.z) * 0.8; }   // 진 안에서 나온다
+        else { e.cx[a] = e.cx[last]; e.cz[a] = e.cz[last]; e.cf[a] = e.cf[last]; }
+      }
+    }
+    e.n--;
+  }
+  e.settled = false;
+}
+
 // 병사 하나하나가 제자리를 향해 스스로 걸어간다 (e.cx, e.cz = 지금 서 있는 곳).
 // 진형 변경·방향 전환·협곡 진입이 전부 "걸어서 자리 잡기"로 보인다.
+// 백병전에서는 앞쪽 몇 줄이 대열을 풀고 적과 뒤섞여 싸운다.
 // 가까이 당기면 시선이 머무는 곳의 병사만 정밀 모델(e.hi)로 옮겨 그린다.
 const HI_CAP = 2600;
-function poseArmy(e, wx, wz, yaw, step, hiR, stride) {
+function poseArmy(e, wx, wz, yaw, hiR, stride) {
   const n = e.n, focusX = state.camera.x + 0.5, focusZ = state.camera.y + 0.5, fold = e.fold;
   const useHi = hiR > 0 && Math.hypot(wx - focusX, wz - focusZ) < hiR + Math.max(e.ext, fold ? e.colLen || 9 : 0);
-  const key = wx.toFixed(3) + "," + wz.toFixed(3) + "," + yaw.toFixed(3) + "," + fold
+  const key = wx.toFixed(3) + "," + wz.toFixed(3) + "," + yaw.toFixed(3) + "," + fold + "," + e.mk.toFixed(2)
     + "," + e.foeK.toFixed(2) + "," + e.fx.toFixed(1) + "," + e.fz.toFixed(1) + "," + n + "," + stride
     + (useHi ? "," + focusX.toFixed(1) + "," + focusZ.toFixed(1) + "," + hiR.toFixed(1) : "");
   // 화면 밖에 있다 다시 들어온 부대는 이미 자리를 잡은 모습으로 나타난다.
-  const nowT = performance.now(), away = nowT - (e.poseT || 0) > 600; e.poseT = nowT;
-  if (key === e.poseKey && e.settled) { e.shuffle = 0; return; }
+  const nowT = performance.now(), away = nowT - (e.poseT || 0) > 1500; e.poseT = nowT;
+  if (key === e.poseKey && e.settled && e.mk < 0.01) { e.shuffle = 0; return; }
   e.poseKey = key;
   if (useHi && !e.hi) {
     e.hi = new THREE.InstancedMesh(M3.lodGeo(e.type, 2), e.sm.mat, Math.min(HI_CAP, e.pts.length));
@@ -906,24 +967,21 @@ function poseArmy(e, wx, wz, yaw, step, hiR, stride) {
   const c = Math.cos(yaw), sn = Math.sin(yaw), y0 = e.group.position.y;
   const D = e.cav ? DIM.cav : DIM.inf, cell = D.x * D.z * 1.15;     // 한 사람이 차지하는 비탈면 넓이
   if (fold) buildFlow(e, n * cell, Math.min(2.4, Math.sqrt(n * cell) * 0.5));
-  const big = Math.sqrt(stride), foeYaw = -Math.atan2(e.fz, e.fx), tilt = e.cav ? 0.8 : -0.4;
-  const lo = e.inst.instanceMatrix.array, hi = useHi ? e.hi.instanceMatrix.array : null, pn = e.pen.instanceMatrix.array;
-  const hiR2 = hiR * hiR, hiCap = useHi ? e.hi.instanceMatrix.count : 0, cx = e.cx, cz = e.cz;
-  const snap = away || e.lastStride !== stride; e.lastStride = stride;
-  const reach = 0.03 + step * 3, yC = heightAt(wx, wz), extF = fold ? 1 : e.ext;
-  let r = 0, nl = 0, nh = 0, np = 0, worst = 0, moved = 0, cnt = 0;
+
+  // 1) 저마다의 자리
+  const yC = heightAt(wx, wz), foeYaw = -Math.atan2(e.fz, e.fx), extF = fold ? 1 : e.ext;
+  let r = 0;
   for (let i = 0; i < n; i += stride) {
     const p = e.pts[i];
-    let gx, gz, face;
     if (fold) {
       const a = (i + 0.5) * cell;
       while (r < RW.n - 2 && RW.A[r + 1] < a) r++;
       const q = Math.min(r + 1, RW.n - 1), f = q > r ? Math.min(1, (a - RW.A[r]) / (RW.A[q] - RW.A[r] || 1)) : 0;
       // 고정된 좌우 비율(황금비 수열) — 길 폭이 변해도 자리가 튀지 않고 부드럽게 좁아진다
       const u = (i * 0.6180339887) % 1, lat = -(RW.L[r] + (RW.L[q] - RW.L[r]) * f) + (RW.W[r] + (RW.W[q] - RW.W[r]) * f) * u;
-      gx = RW.x[r] + (RW.x[q] - RW.x[r]) * f + (RW.nx[r] + (RW.nx[q] - RW.nx[r]) * f) * lat;
-      gz = RW.z[r] + (RW.z[q] - RW.z[r]) * f + (RW.nz[r] + (RW.nz[q] - RW.nz[r]) * f) * lat;
-      face = RW.yaw[r] + p.yaw;
+      TX[i] = RW.x[r] + (RW.x[q] - RW.x[r]) * f + (RW.nx[r] + (RW.nx[q] - RW.nx[r]) * f) * lat;
+      TZ[i] = RW.z[r] + (RW.z[q] - RW.z[r]) * f + (RW.nz[r] + (RW.nz[q] - RW.nz[r]) * f) * lat;
+      TF[i] = RW.yaw[r] + p.yaw;
     } else {
       let ox = p.x * c + p.z * sn, oz = p.z * c - p.x * sn;
       if (!e.garrison) {
@@ -932,45 +990,109 @@ function poseArmy(e, wx, wz, yaw, step, hiR, stride) {
         if (dh * dh > 0.003 && r2 > 0.01) { const k = 1 / Math.sqrt(1 + dh * dh / r2); ox *= k; oz *= k; }
         for (let k = 0; k < 7 && blockedAt(wx + ox, wz + oz, false); k++) { ox *= 0.8; oz *= 0.8; }
       }
-      gx = wx + ox; gz = wz + oz; face = p.yaw + yaw;
+      TX[i] = wx + ox; TZ[i] = wz + oz; TF[i] = p.yaw + yaw;
     }
-    // 제자리까지 걸어간다
+    TW[i] = 0;
+  }
+  if (e.rematch && stride === 1 && !away) reassign(e, n, c, -sn);
+  e.rematch = false;
+
+  // 2) 백병전: 쐐기든 원이든 적 앞에서는 전열을 곧게 펴고, 앞줄은 맞선 적과 뒤섞인다.
+  const X = e.fx, Z = e.fz, mk = e.mk, o = e.foe;
+  let line = 0;
+  if (mk > 0.01) {
+    FB.fill(-99);
+    let Fm = -99;
+    for (let i = 0; i < n; i += stride) {
+      const ax = TX[i] - wx, az = TZ[i] - wz, al = ax * X + az * Z, b = Math.max(0, Math.min(159, Math.round((az * X - ax * Z) * 10) + 80));
+      if (al > FB[b]) FB[b] = al;
+      if (al > Fm) Fm = al;
+    }
+    e.front += (Fm - e.front) * (e.front ? ease(0.1) : 1);
+    let half = 0, lo = 0, hw = 9;
+    if (o && o.x != null) {
+      const dx = o.x - wx, dz = o.z - wz;
+      lo = dz * X - dx * Z; hw = Math.max(0.4, supportOf(o, -Z, X), supportOf(o, Z, -X));
+      half = Math.max(-4, Math.min(2, (dx * X + dz * Z - Fm - (o.foe === e && o.mk > 0.3 && o.front ? o.front : supportOf(o, -X, -Z))) * (o.garrison || o.foe !== e ? 1 : 0.5)));
+    }
+    e.half = e.half == null ? half : e.half + (half - e.half) * ease(0.06);
+    line = Fm + e.half;                                  // 창끝이 맞닿는 선
+    const flat = fold || e.garrison ? 0 : mk, back = Math.min(0, e.half) * mk, zone = (e.cav ? 0.6 : 0.42) + Math.max(0, e.half), tm = M3.uTime.value;
+    for (let i = 0; i < n; i += stride) {
+      const p = e.pts[i], ax = TX[i] - wx, az = TZ[i] - wz, al0 = ax * X + az * Z, la = az * X - ax * Z;
+      const b = Math.max(0, Math.min(159, Math.round(la * 10) + 80));
+      let go = flat * (Fm - FB[b]) + back, side = 0;
+      const s = line - al0 - go, w = Math.max(0, 1 - s / zone) * mk, off = la - lo, ex = Math.abs(off) - hw;
+      if (ex < 0.1) {
+        go += w * (Math.max(0, e.half) + 0.02 + p.h1 * 0.2);
+        side = w * ((p.h2 - 0.5) * 0.14 + Math.sin(tm * (0.5 + p.h1) + p.h2 * 40) * 0.03);
+        go += w * Math.sin(tm * (0.7 + p.h2 * 0.6) + p.h1 * 40) * 0.035;       // 밀고 밀리는 실랑이
+      } else if (s < 1) {
+        const k = mk * (1 - Math.max(0, s)) * Math.min(1, ex / 0.3), m = Math.min(ex, 1);      // 남는 폭은 적의 옆구리로 감싸 든다
+        go += k * m * 0.7; side = -Math.sign(off) * k * m * 0.75;
+      }
+      TX[i] += X * go - Z * side; TZ[i] += Z * go + X * side;
+      TW[i] = Math.min(1, w * 1.6);
+    }
+  }
+
+  // 3) 걸어간다 — 사람(말)이 낼 수 있는 속도까지만
+  const big = Math.sqrt(stride), tilt = e.cav ? 0.8 : -0.4;
+  const lo4 = e.inst.instanceMatrix.array, hi = useHi ? e.hi.instanceMatrix.array : null, pn = e.pen.instanceMatrix.array;
+  const hiR2 = hiR * hiR, hiCap = useHi ? e.hi.instanceMatrix.count : 0, cx = e.cx, cz = e.cz, cF = e.cf, cv = e.cv;
+  const ls = e.lastStride || stride; e.lastStride = stride;
+  const base = ((e.cav ? 0.75 : 0.45) + e.speed * 1.2 + (e.slide || 0)) * fDt, catchUp = (mk > 0.01 && e.speed < 0.2 ? 0.3 : 0.8) * fDt, kGo = ease(0.2), kTurn = ease(0.16), kV = ease(0.2), full = (e.cav ? 0.7 : 0.4) * Math.max(fDt, 1e-4);
+  const dash = (e.cav ? 1.5 : 0.8) * Math.max(1, e.speed * 0.6) * fDt;       // 뒤처진 병사가 더 낼 수 있는 속도의 한계
+  let nl = 0, nh = 0, np = 0, worst = 0, moved = 0, cnt = 0, lagX = 0, lagZ = 0;
+  for (let i = 0; i < n; i += stride) {
+    const p = e.pts[i];
+    let gx = TX[i], gz = TZ[i], face = TF[i], went = 0;
+    if (away || !(cx[i] === cx[i])) { cx[i] = gx; cz[i] = gz; cF[i] = face; }
+    else if (i % ls) { cx[i] = gx + lagX; cz[i] = gz + lagZ; cF[i] = cF[i - i % ls]; }        // 멀리서 생략됐던 병사: 옆 사람과 나란히
     const mx = gx - cx[i], mz = gz - cz[i], md = Math.sqrt(mx * mx + mz * mz);
-    if (snap || !(md < 8)) { cx[i] = gx; cz[i] = gz; }
-    else if (md > 0.0005) {
-      const go = Math.min(md * 0.2, reach) / md;
-      cx[i] = gx = cx[i] + mx * go; cz[i] = gz = cz[i] + mz * go;
+    if (md > 0.0005) {
+      went = Math.min(md * kGo, base + Math.min(md * catchUp, dash));
+      const k = went / md;
+      cx[i] = gx = cx[i] + mx * k; cz[i] = gz = cz[i] + mz * k;
       if (md > worst) worst = md;
-      moved += md * go;
     }
-    cnt++;
+    lagX = cx[i] - TX[i]; lagZ = cz[i] - TZ[i];
+    if (went > full * 0.15) { moved += went; cnt++; }
+    cv[i] += (Math.min(1, went / full) - cv[i]) * kV;
     if (e.foeK > 0.01) {      // 적과 맞닿은 쪽 병사부터 적을 향해 돌아선다
-      const along = (gx - wx) * e.fx + (gz - wz) * e.fz;
-      if (!e.garrison) face = lerpAngle(face, foeYaw, e.foeK * Math.max(0, Math.min(1, 0.55 + along / extF)));
+      const along = (gx - wx) * X + (gz - wz) * Z;
+      if (!e.garrison) face = lerpAngle(face, foeYaw + (p.h1 - 0.5) * 1.5 * TW[i], e.foeK * Math.max(TW[i], Math.min(1, 0.55 + along / extF)));
       else if (along > 0) face = lerpAngle(face, foeYaw, e.foeK);
     }
+    if (md > 0.22 && TW[i] < 0.3) face = lerpAngle(face, -Math.atan2(mz, mx), Math.min(1, (md - 0.22) * 4));   // 자리를 옮길 때는 가는 쪽을 본다
+    face = cF[i] = lerpAngle(cF[i], face, kTurn);
     sampleGround(gx, gz);
     const cf = Math.cos(face), sf = Math.sin(face), g = (_hx * cf - _hz * sf) * tilt;   // tan(기울기)
     const ca = 1 / Math.sqrt(1 + g * g), sa = g * ca, t = face - yaw, ct = Math.cos(t), st = Math.sin(t);
     const ox = gx - wx, oz = gz - wz, sc = p.sc;
-    let arr = lo, o;
+    let arr = lo4, q;
     const fdx = gx - focusX, fdz = gz - focusZ;
-    if (nh < hiCap && fdx * fdx + fdz * fdz < hiR2) { arr = hi; o = nh++ * 16; } else o = nl++ * 16;
+    if (nh < hiCap && fdx * fdx + fdz * fdz < hiR2) { arr = hi; q = nh++ * 16; } else q = nl++ * 16;
     const lx = ox * c - oz * sn, ly = _hy - y0, lz = ox * sn + oz * c;
-    // 멀리서는 몇 명 걸러 그리되 폭만 넓혀 밀도를 지킨다
-    arr[o] = ct * ca * sc; arr[o + 1] = sa * sc; arr[o + 2] = -st * ca * sc; arr[o + 3] = 0;
-    arr[o + 4] = -ct * sa * sc; arr[o + 5] = ca * sc * (stride > 1 ? 1.15 : 1); arr[o + 6] = st * sa * sc; arr[o + 7] = 0;
-    arr[o + 8] = st * sc * big; arr[o + 9] = 0; arr[o + 10] = ct * sc * big; arr[o + 11] = 0;
-    arr[o + 12] = lx; arr[o + 13] = ly; arr[o + 14] = lz; arr[o + 15] = 1;
+    // 멀리서는 몇 명 걸러 그리되 폭만 넓혀 밀도를 지킨다.
+    // 행렬의 빈칸(w)에 "이 병사가 지금 걷는 정도"를 아주 작은 수로 실어 셰이더에 넘긴다.
+    arr[q] = ct * ca * sc; arr[q + 1] = sa * sc; arr[q + 2] = -st * ca * sc; arr[q + 3] = 0;
+    arr[q + 4] = -ct * sa * sc; arr[q + 5] = ca * sc * (stride > 1 ? 1.15 : 1); arr[q + 6] = st * sa * sc; arr[q + 7] = cv[i] * 1e-6;
+    arr[q + 8] = st * sc * big; arr[q + 9] = 0; arr[q + 10] = ct * sc * big; arr[q + 11] = 0;
+    arr[q + 12] = lx; arr[q + 13] = ly; arr[q + 14] = lz; arr[q + 15] = 1;
     if (i % 200 === 96 && np < e.pen.instanceMatrix.count) {
-      const q = np++ * 16, f = INF_H * 1.05;
-      pn.fill(0, q, q + 16);
-      pn[q] = ct * f; pn[q + 2] = -st * f; pn[q + 5] = f; pn[q + 8] = st * f; pn[q + 10] = ct * f;
-      pn[q + 12] = lx; pn[q + 13] = ly; pn[q + 14] = lz; pn[q + 15] = 1;
+      const w = np++ * 16, f = INF_H * 1.05;
+      pn.fill(0, w, w + 16);
+      pn[w] = ct * f; pn[w + 2] = -st * f; pn[w + 5] = f; pn[w + 8] = st * f; pn[w + 10] = ct * f;
+      pn[w + 12] = lx; pn[w + 13] = ly; pn[w + 14] = lz; pn[w + 15] = 1;
     }
   }
-  e.settled = worst < 0.004;
+  e.worst = worst; e.settled = worst < 0.004 && nowT - (e.moveT || 0) > 700;
+  if (worst >= 0.004) e.moveT = nowT;
   e.shuffle = cnt ? moved / cnt : 0;
+  // 셰이더: 맞닿은 선 근처의 병사만 무기를 휘두른다
+  if (mk > 0.01) { const z = (e.cav ? 0.55 : 0.4) + Math.max(0, e.half) * 0.5; e.sm.u.uExt.value = z; e.sm.u.uFold.value = 0.85 - line / z; }
+  else { e.sm.u.uExt.value = fold ? 1 : e.ext; e.sm.u.uFold.value = fold ? 0.75 : 0; }
   e.inst.count = e.ghost.count = nl; e.inst.instanceMatrix.needsUpdate = true;
   e.pen.count = np; e.pen.instanceMatrix.needsUpdate = true;
   if (e.hi) { e.hi.count = nh; if (nh) e.hi.instanceMatrix.needsUpdate = true; }
@@ -1001,7 +1123,7 @@ function separateArmies() {
     const o = e.melee && e.foe;
     if (!o || o.x == null || !o.group.visible || e.garrison) continue;
     let dx = o.bx - e.bx, dz = o.bz - e.bz; const d = Math.hypot(dx, dz) || 1; dx /= d; dz /= d;
-    const gap = d - supportOf(e, dx, dz) - supportOf(o, -dx, -dz) - 0.04;
+    const gap = d - supportOf(e, dx, dz) - supportOf(o, -dx, -dz) - 1.0;      // 이만한 틈은 앞줄이 스스로 달려가 메운다
     if (gap > 0 && gap < 6) { const k = gap * (o.melee && o.foe === e && !o.garrison ? 0.5 : 1); e.tx += dx * k; e.tz += dz * k; }
   }
   for (let it = 0; it < 10; it++) {
@@ -1014,7 +1136,7 @@ function separateArmies() {
       const real = Math.hypot(B.bx + B.tx - A.bx - A.tx, B.bz + B.tz - A.bz - A.tz);
       const foe = A.owner !== B.owner;
       // 적과는 앞줄이 창 길이만큼 맞물리고, 아군끼리는 간격을 둔다.
-      const over = supportOf(A, dx, dz) + supportOf(B, -dx, -dz) + (foe ? 0.04 : 0.3) - real;
+      const over = supportOf(A, dx, dz) + supportOf(B, -dx, -dz) + (foe ? -0.7 : 0.3) - real;            // 적과의 얕은 겹침은 병사들이 물러서며 푼다
       if (over <= 0) continue;
       const wa = A.garrison ? 0 : B.garrison ? 1 : 0.5, k = over * 0.6;
       A.tx -= dx * k * wa; A.tz -= dz * k * wa; B.tx += dx * k * (1 - wa); B.tz += dz * k * (1 - wa);
@@ -1026,7 +1148,16 @@ function separateArmies() {
     // 밀려나더라도 절벽 위나 강 한가운데로는 가지 않는다.
     const rock = tileKind(e.bx, e.bz) === "mountain";
     for (let k = 0; k < 5 && blockedAt(e.bx + e.tx, e.bz + e.tz, rock); k++) { e.tx *= k < 4 ? 0.6 : 0; e.tz *= k < 4 ? 0.6 : 0; }
-    e.ox += (e.tx - e.ox) * 0.07; e.oz += (e.tz - e.oz) * 0.07;
+    // 목표를 천천히 따라가고, 조금 어긋난 정도로는 움직이지 않는다 — 여럿이 얽혀도 떠밀려 다니지 않게.
+    const young = performance.now() - e.born < 1200 && !e.moved, f = young ? 1 : ease(e.speed > 0.2 ? 0.08 : 0.02);
+    e.sx = (e.sx || 0) + (e.tx - (e.sx || 0)) * f; e.sz = (e.sz || 0) + (e.tz - (e.sz || 0)) * f;
+    const off = Math.hypot(e.sx - e.ox, e.sz - e.oz);
+    if (off > 0.35) e.shove = true; else if (off < 0.06) e.shove = false;
+    if (!e.shove && !young) { e.slide = 0; continue; }
+    const gx = (e.sx - e.ox) * ease(0.07), gz = (e.sz - e.oz) * ease(0.07), g = Math.hypot(gx, gz);
+    // 행군 속도(e.speed)는 서버 위치로만 잰다 — 여기서 밀린 몫이 들어가면 스스로 빨라진다.
+    const lim = young ? 9 : ((e.cav ? 0.55 : 0.35) + e.speed * 0.4) * fDt, k = g > lim ? lim / g : 1;
+    e.ox += gx * k; e.oz += gz * k; e.slide = Math.min(1, g * k / Math.max(fDt, 1e-4));
   }
 }
 
@@ -1054,15 +1185,14 @@ function battleFX(v, dt) {
     if (e.str == null) e.str = a.strength;
     if (a.strength < e.str) {
       const lost = e.str - a.strength; e.str = a.strength;
-      e.lossAcc = (e.lossAcc || 0) + lost; e.bodyAcc = (e.bodyAcc || 0) + lost / 3;
+      e.lossAcc = (e.lossAcc || 0) + lost;
     } else e.str = a.strength;
     e.lossT = (e.lossT || 0) + dt;
     if (e.lossT > 1.3) {
       if (e.lossAcc >= 1 && e.group.visible) (state.floatText = state.floatText || []).push({ id: a.id, n: Math.round(e.lossAcc), t: performance.now(), own: a.ownerId === state.you, j: Math.random() });
       e.lossT = 0; e.lossAcc = 0;
     }
-    if (!e.group.visible) { e.bodyAcc = 0; continue; }
-    while ((e.bodyAcc || 0) >= 1) { e.bodyAcc = Math.min(40, e.bodyAcc) - 1; frontPoint(e, _fp); fx.fallen(e.hex, e.type, _fp.x, _fp.z, -(e.cur || 0)); }
+    if (!e.group.visible) continue;
     if (a.charging && camDist < 90 && Math.random() < dt * 22) {      // 돌격의 흙보라
       const s = Math.sin(e.cur), c = Math.cos(e.cur), o = (Math.random() - 0.5) * e.ext * 1.4, b = Math.random() * e.ext;
       fx.dust(e.x - c * b - s * o, e.z - s * b + c * o, 2, 0.2, 1.0);
@@ -1109,6 +1239,8 @@ function syncArmies(v) {
     const glyph = String(a.general || (fac && fac.name) || "軍").charAt(0);
     const sig = a.ownerId + "|" + (a.formation || "eorin") + "|" + a.type + "|" + garrisonR + "|" + glyph;
     let e = armyPool.get(a.id);
+    if (e && n < e.n) fell(e, e.n - n, a.inCombat);
+    else if (e && n > e.n && n <= e.pts.length) { e.cx.fill(NaN, e.n, n); e.settled = false; }      // 합류한 병사
     if (e && e.sig === sig && n <= e.pts.length && (n > e.pts.length * 0.7 || n < 12)) e.n = n;
     else if (e) {
       const old = e;
@@ -1116,14 +1248,15 @@ function syncArmies(v) {
       freeArmy(old, e.sm === old.sm);
       e.sig = sig; e.cur = old.cur; e.x = old.x; e.z = old.z;
       e.hist = old.hist; e.speed = old.speed;
-      for (const k of ["bx", "bz", "ox", "oz", "fx", "fz", "foeK", "volley", "str", "fold", "foldSince", "colLen", "supW"]) e[k] = old[k];
-      armyPool.set(a.id, e);
+      for (const k of ["bx", "bz", "ox", "oz", "fx", "fz", "foeK", "volley", "str", "fold", "foldSince", "colLen", "supW", "mk", "front", "half", "foe", "iv", "gapT", "poseT", "lastStride", "born", "moved", "gy", "rk", "sx", "sz", "shove"]) e[k] = old[k];
+      armyPool.set(a.id, e); e.id = a.id;
+      for (const q of armyPool.values()) if (q.foe === old) q.foe = e;
       scene.add(e.group);
     }
     if (!e) {
       e = buildArmy(a, n, garrisonR, glyph, null);
       e.sig = sig; e.cur = a.facing || 0;
-      armyPool.set(a.id, e);
+      armyPool.set(a.id, e); e.id = a.id;
       scene.add(e.group);
     }
     // 이동 보간 (2D 와 동일한 식)
@@ -1142,10 +1275,16 @@ function syncArmies(v) {
       e.bx = e.x = wx; e.bz = e.z = wz; e.ox = e.oz = 0;
       e.hist = [{ x: a.x + 0.5, z: a.y + 0.5 }, ...(a.trail || []).map((t) => ({ x: t.x + 0.5, z: t.y + 0.5 }))];
     } else {
-      const mx = (wx - e.bx) * 0.11, mz = (wz - e.bz) * 0.11;
-      e.bx += mx; e.bz += mz;
+      // 새 위치가 오면 다음 스냅샷이 올 때까지의 시간에 맞춰 고른 속도로 간다 (빨라졌다 느려졌다 하지 않게).
+      const iv = e.iv || (e.iv = { x: wx, z: wz, t: now, v: 0 }), dl = Math.hypot(wx - e.bx, wz - e.bz);
+      if (iv.x !== wx || iv.z !== wz) {
+        e.gapT = (e.gapT || 0.2) * 0.8 + Math.max(0.1, Math.min(0.6, (now - iv.t) / 1000)) * 0.2;
+        iv.x = wx; iv.z = wz; iv.t = now; iv.v = dl / (e.gapT * 1.2);
+      }
+      let walked = 0;
+      if (dl > 1e-5) { const k = Math.min(1, Math.max(iv.v, 0.05) * fDt / dl); e.bx += (wx - e.bx) * k; e.bz += (wz - e.bz) * k; e.moved = true; walked = dl * k; }
       const nx = e.bx + e.ox, nz = e.bz + e.oz;
-      step = Math.hypot(nx - e.x, nz - e.z); e.x = nx; e.z = nz;
+      step = walked; e.x = nx; e.z = nz;
       // 자취: 실제 행군로를 따른다. 되돌아가는 길이면 겹치는 구간을 잘라 대열이 접히지 않게 한다.
       const h0 = e.hist[0];
       if (!h0 || Math.hypot(h0.x - e.bx, h0.z - e.bz) > 0.3) {
@@ -1155,24 +1294,26 @@ function syncArmies(v) {
         e.hist.unshift({ x: e.bx, z: e.bz }); if (e.hist.length > 140) e.hist.pop();
       }
     }
-    e.speed += (step * 60 - e.speed) * 0.08;       // 대략 초당 타일
+    if (fDt > 0) e.speed += (Math.min(12, step / fDt) - e.speed) * ease(0.08);       // 초당 타일
     updateFold(e, now);
     const gy = heightAt(e.x, e.z);
     const climb = e.gy == null ? 0 : gy - e.gy; e.gy = gy;
     const step3 = Math.min(1, Math.hypot(step, climb));      // 오르내린 높이까지 더한 실제 이동 거리
     // 맞붙은 적의 방향 (앞줄 판정·몸 돌리기·연출용)
-    e.melee = !!a.inCombat; e.foe = null;
+    e.melee = !!a.inCombat;
+    const oldFoe = e.foe && armyPool.get(e.foe.id) === e.foe ? e.foe : null; e.foe = null;
     if (a.inCombat || a.shot) {
       let bd = 1e9, bx = 0, bz = 0;
       if (a.shot && !a.inCombat) { bx = a.shot[0] + 0.5 - e.x; bz = a.shot[1] + 0.5 - e.z; bd = 1; }
       else for (const o of armyPool.values()) {
         if (o.owner === a.ownerId || o.x == null) continue;
-        const d = Math.hypot(o.x - e.x, o.z - e.z);
+        const d = Math.hypot(o.x - e.x, o.z - e.z) - (o === oldFoe ? 1.5 : 0);
         if (d < bd && d < 14) { bd = d; bx = o.x - e.x; bz = o.z - e.z; e.foe = o; }
       }
-      if (bd < 1e9) { const L = Math.hypot(bx, bz) || 1; e.fx += (bx / L - e.fx) * 0.08; e.fz += (bz / L - e.fz) * 0.08; }
-      e.foeK = Math.min(1, e.foeK + 0.03);
-    } else e.foeK = Math.max(0, e.foeK - 0.03);
+      if (bd < 1e9) { const to = Math.atan2(bz, bx), an = e.foeK < 0.05 ? to : lerpAngle(Math.atan2(e.fz, e.fx), to, ease(0.05)); e.fx = Math.cos(an); e.fz = Math.sin(an); }
+      e.foeK = Math.min(1, e.foeK + fDt * 1.8);
+    } else e.foeK = Math.max(0, e.foeK - fDt * 1.8);
+    e.mk = e.melee && e.foe ? Math.min(1, e.mk + fDt * 0.9) : Math.max(0, e.mk - fDt * 0.6);
 
     // 화면 밖 부대는 건너뛰고, 먼 부대는 저폴리로 바꾼다.
     const far = camera.position.distanceTo(_p3.set(e.x, gy, e.z));
@@ -1191,18 +1332,20 @@ function syncArmies(v) {
 
     e.group.position.set(e.x, gy, e.z);
     if (garrisonR) e.cur = 0;    // 주둔 고리는 회전 없음
-    else e.cur = lerpAngle(e.cur == null ? (a.facing || 0) : e.cur, a.facing || 0, 0.14);
+    else {
+      const want = a.facing || 0, turn = e.cur == null ? 0 : Math.abs(lerpAngle(0, want - e.cur, 1));
+      if (turn > 0.7) { e.cur = want; e.rematch = true; }            // 크게 틀 때는 각자 돌아서서 새 자리로
+      else e.cur = lerpAngle(e.cur == null ? want : e.cur, want, ease(0.1));
+    }
     e.group.rotation.y = -e.cur;
-    if (e.group.visible) poseArmy(e, e.x, e.z, -e.cur, step3, hiR, stride);
+    if (e.group.visible) poseArmy(e, e.x, e.z, -e.cur, hiR, stride);
     e.std.rotation.y = e.cur + (state.camera.yaw || 0);    // 깃발은 늘 바람 방향(화면 기준)으로 나부낀다
 
     const u = e.sm.u;
     const walk = Math.max(step3, e.shuffle || 0);           // 자리를 옮기는 병사도 발을 놀린다
-    u.uMarch.value += ((moving && !a.inCombat ? Math.max(0.45, Math.min(1, e.speed * 1.6)) : Math.min(0.9, walk * 120)) - u.uMarch.value) * 0.12;
-    u.uPhase.value = (u.uPhase.value + Math.min(0.24, walk * (e.cav ? 22 : 34))) % 6283.185307;
-    u.uFight.value += ((a.inCombat ? 1 : 0) - u.uFight.value) * 0.12;
-    u.uShoot.value += ((a.shot && !a.inCombat ? 1 : 0) - u.uShoot.value) * 0.1;
-    u.uExt.value = e.fold ? 1 : e.ext; u.uFold.value = e.fold ? 0.75 : 0;
+    u.uPhase.value = (u.uPhase.value + Math.min(0.3, walk * (e.cav ? 22 : 34))) % 6283.185307;
+    u.uFight.value += ((a.inCombat ? 1 : 0) - u.uFight.value) * ease(0.08);
+    u.uShoot.value += ((a.shot && !a.inCombat ? 1 : 0) - u.uShoot.value) * ease(0.1);
     { const c = Math.cos(e.cur), s = Math.sin(e.cur); u.uFoe.value.set(e.fx * c + e.fz * s, -e.fx * s + e.fz * c); }
 
     const isSel = (state.selected && state.selected.kind === "army" && state.selected.id === a.id)
@@ -1405,7 +1548,7 @@ function renderOnce() {
   if (state.__terrVersion !== lastTerrVer) { lastTerrVer = state.__terrVersion; if (terrTex) terrTex.needsUpdate = true; }
 
   const tNow = performance.now(), dt = v.speed ? Math.min(0.05, (tNow - lastT) / 1000) : 0;   // 일시정지면 연출도 멈춘다
-  lastT = tNow;
+  lastT = tNow; fDt = dt;
   M3.uTime.value = (M3.uTime.value + dt) % 3600;
   updateCamera();
   syncCities(v);

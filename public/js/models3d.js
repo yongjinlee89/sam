@@ -342,6 +342,11 @@ float iH = 0.5;
   // 개인차(0~1)는 키 차이에 실려 온다 — 움직여도, 모델 단계가 바뀌어도 그대로다.
   iH = clamp((length(instanceMatrix[0].xyz) / uH - 0.92) / 0.16, 0.0, 1.0);
 #endif
+// 이 병사가 지금 걷는 정도 — 선 사람은 서 있고 걷는 사람만 발을 놀린다.
+float mch = uMarch;
+#ifdef USE_INSTANCING
+  mch = clamp(instanceMatrix[1].w * 1e6, 0.0, 1.0);
+#endif
 float jn = aMat.w;
 float ph = uPhase + iH * 1.4;   // 실제 이동 거리로 도는 걸음 위상 — 발이 미끄러지지 않는다
 float ft = uTime * (3.2 + iH * 2.0) + iH * 6.283;
@@ -351,22 +356,26 @@ float front = 1.0;
   front = smoothstep(-0.25, 0.75, dot(instanceMatrix[3].xz, uFoe) / uExt + uFold);
 #endif
 float act = uFight * front;
+// 두 가지 공격: 찌르기 / 치켜들었다 내려치기. 사이사이 막고 휘청인다.
 float hit = pow(max(0.0, sin(ft)), 3.0) * act;
+float chop = step(0.55, fract(iH * 5.7)) * (1.0 - uCav), cyc = fract(ft / 6.2832);
+float wind = smoothstep(0.02, 0.42, cyc) * (1.0 - smoothstep(0.46, 0.56, cyc)) * chop * act;
+float reel = pow(max(0.0, sin(uTime * 0.9 + iH * 57.0)), 10.0) * act;
 // 활: 1.7초 주기로 당겼다(0→1) 놓는다. 대열이 거의 함께 쏜다.
 float dr = fract(uTime / 1.7 + iH * 0.16);
 float drawn = smoothstep(0.1, 0.62, dr) * (1.0 - smoothstep(0.70, 0.74, dr)) * uShoot;
 float ja = 0.0;
-if (jn > 0.5 && jn < 1.5) ja = sin(ph) * 0.55 * uMarch - 0.22 * uFight;
-else if (jn < 2.5 && jn > 1.5) ja = -sin(ph) * 0.55 * uMarch + 0.3 * uFight;
-else if (jn < 3.5 && jn > 2.5) ja = -sin(ph) * 0.10 * uMarch + 0.12 * uFight;
-else if (jn < 4.5 && jn > 3.5) ja = sin(ph) * 0.06 * uMarch - (1.15 + 0.2 * hit) * act;
-else if (jn < 5.5 && jn > 4.5) ja = sin(ph) * 0.62 * uMarch + hit * 0.5;
-else if (jn < 6.5 && jn > 5.5) ja = sin(ph + 0.9) * 0.62 * uMarch + hit * 0.35;
-else if (jn < 7.5 && jn > 6.5) ja = -sin(ph) * 0.55 * uMarch;
-else if (jn < 8.5 && jn > 7.5) ja = -sin(ph + 0.9) * 0.55 * uMarch;
-else if (jn < 9.5 && jn > 8.5) ja = sin(ph + 1.2) * 0.08 * uMarch + sin(uTime * 0.9 + iH * 20.0) * 0.05;
-else if (jn < 10.5 && jn > 9.5) ja = -(0.75 + 0.15 * hit) * act;
-else if (jn < 11.5 && jn > 10.5) ja = -0.95 * (1.0 - uShoot) + uShoot * 0.22 + sin(ph) * 0.1 * uMarch;
+if (jn > 0.5 && jn < 1.5) ja = sin(ph) * 0.55 * mch - 0.22 * uFight;
+else if (jn < 2.5 && jn > 1.5) ja = -sin(ph) * 0.55 * mch + 0.3 * uFight;
+else if (jn < 3.5 && jn > 2.5) ja = -sin(ph) * 0.10 * mch + 0.12 * uFight;
+else if (jn < 4.5 && jn > 3.5) ja = sin(ph) * 0.06 * mch - (1.15 + 0.2 * hit - 1.05 * wind) * act;
+else if (jn < 5.5 && jn > 4.5) ja = sin(ph) * 0.62 * mch + hit * 0.5;
+else if (jn < 6.5 && jn > 5.5) ja = sin(ph + 0.9) * 0.62 * mch + hit * 0.35;
+else if (jn < 7.5 && jn > 6.5) ja = -sin(ph) * 0.55 * mch;
+else if (jn < 8.5 && jn > 7.5) ja = -sin(ph + 0.9) * 0.55 * mch;
+else if (jn < 9.5 && jn > 8.5) ja = sin(ph + 1.2) * 0.08 * mch + sin(uTime * 0.9 + iH * 20.0) * 0.05;
+else if (jn < 10.5 && jn > 9.5) ja = -(0.75 + 0.15 * hit - 0.9 * wind) * act;
+else if (jn < 11.5 && jn > 10.5) ja = -0.95 * (1.0 - uShoot) + uShoot * 0.22 + sin(ph) * 0.1 * mch;
 else if (jn > 11.5) ja = -0.75 * (1.0 - uShoot) + uShoot * 0.12;
 float jc = cos(ja), js = sin(ja);
 mat2 jr = mat2(jc, js, -js, jc);
@@ -383,12 +392,13 @@ function patchSoldier(shader, u, depth) {
       if ((jn > 3.5 && jn < 4.5) || (jn > 9.5 && jn < 10.5)) transformed.x += hit * 0.26;
       if (jn > 11.5) transformed.x += (1.0 - drawn) * 0.17 * uShoot;
       // 파고들었다 물러서는 발놀림
-      transformed.x += hit * 0.12 + sin(uTime * 1.3 + iH * 40.0) * 0.09 * act;
+      transformed.x += hit * 0.12 + sin(uTime * 1.3 + iH * 40.0) * 0.09 * act - reel * 0.16;
+      if (uCav < 0.5) { float le = -0.20 * hit + 0.14 * wind + 0.24 * reel; float lc = cos(le), lz = sin(le); transformed.xy = vec2(lc * transformed.x - lz * transformed.y, lz * transformed.x + lc * transformed.y); }
       transformed.z += sin(uTime * 0.9 + iH * 71.0) * 0.07 * act;
       // 군마는 앞발을 들고 치받는다
       if (uCav > 0.5) { float ra = pow(max(0.0, sin(ft * 0.6 + 1.0)), 6.0) * 0.38 * act; float rc = cos(ra), rs = sin(ra);
         vec2 rp = transformed.xy - vec2(-0.26, 0.05); transformed.xy = vec2(rc * rp.x - rs * rp.y, rs * rp.x + rc * rp.y) + vec2(-0.26, 0.05); }
-      transformed.y += abs(sin(ph)) * 0.022 * uMarch;
+      transformed.y += abs(sin(ph)) * 0.022 * mch;
       ` + (depth ? "" : `
       vec3 coat = iH < 0.3 ? vec3(0.13, 0.055, 0.025) : iH < 0.55 ? vec3(0.05, 0.028, 0.018)
         : iH < 0.75 ? vec3(0.24, 0.13, 0.06) : iH < 0.9 ? vec3(0.018, 0.016, 0.015) : vec3(0.42, 0.40, 0.37);
