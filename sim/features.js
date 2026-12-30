@@ -761,6 +761,27 @@ console.log("\n=== 전투 모드 ===");
     check("불을 피한 부대가 원래 가던 곳으로 다시 간다", Math.hypot(a.x - 84, a.y - 50) < 3, a.x + "," + a.y);
   }
 
+  // 전송: 바뀐 끝만 이어 붙인 화면이 서버의 원본과 늘 같다 (클라이언트 코드를 그대로 불러 확인).
+  {
+    const src = require("fs").readFileSync(require("path").join(__dirname, "../public/js/client.js"), "utf8").replace(/\r\n/g, "\n");
+    const load = new Function("state", src.slice(src.indexOf("function decodeVis"), src.indexOf('state.socket.on("game:state"')) + "\nreturn { decodeVis, mergeSnapshot };");
+    const q = mk(), st = { gameView: null }, C = load(st); let bad = 0, small = 0;
+    for (const a of q.armies) if (a.ownerId === "p1" && a.battleRole !== "guard") applyOrder(q, "p1", { type: "move", armyId: a.id, x: 60, y: 50 });
+    for (let i = 0; i < 400; i++) {
+      q.tick(100); const d = q.viewFor("p1"); if (!d) continue;
+      const pv = st.gameView && st.gameView.vis, v = C.mergeSnapshot(JSON.parse(JSON.stringify(Object.assign({}, d, { vis: 1 }))));
+      v.vis = d.vis ? C.decodeVis(new Uint8Array(d.vis), 16000, pv) : pv;
+      small += (d.armies || []).filter((a) => a.pathD).length;
+      if (i === 50) v.armies.forEach((a) => { a.path = []; });            // 화면이 먼저 고쳐 놓은 값
+      const w = q._wire.get("p1"); if (!w.vis.equals(Buffer.from(v.vis))) bad++;
+      for (const a of v.armies) { const o = w.armies.get(a.id); if (!o || JSON.stringify(o.path || []) !== JSON.stringify(a._p || []) || JSON.stringify(o.trail) !== JSON.stringify(a._t)) bad++; }
+    }
+    check("바뀐 것만 보내도 화면은 서버와 똑같다", bad === 0 && small > 20, `어긋남 ${bad}, 줄여 보냄 ${small}`);
+    q.resetWireFor("p1"); q.viewFor("p1", true); let fresh = 0;
+    for (let i = 0; i < 100; i++) { q.tick(100); const d = q.viewFor("p1", true); if (d && ((d.vis && d.vis[0] === 2) || (d.armies || []).some((a) => a.pathD || a.trailD))) fresh++; }
+    check("새로고침하지 않은 옛 화면에는 예전 형식으로 보낸다", fresh === 0);
+  }
+
   // 좁은 길목: 여러 부대를 한 점에 보내도 포개지지 않고 줄지어 선다.
   {
     const q = mk(), m = q.map;

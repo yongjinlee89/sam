@@ -8,6 +8,7 @@ const state = window.SAM;
 state.socket = io({
   // 처음부터 웹소켓으로 붙는다. 롱폴링은 메시지마다 HTTP 헤더가 붙어 무겁다.
   transports: ["websocket"],
+  query: { wire: "2" },          // 이 화면이 읽을 줄 아는 전송 형식 (server.js oldTab)
   reconnection: true,
   reconnectionDelay: 800,
   reconnectionDelayMax: 4000,
@@ -139,10 +140,22 @@ state.socket.on("game:start", () => {
 
 // Decode the server's RLE fog buffer (header 1) or raw passthrough (header 0)
 // back into a flat Uint8Array of per-tile visibility values.
-function decodeVis(raw, total) {
+// 머리글 2 는 지난 시야(prev)에서 바뀐 칸만 담은 것이다 (server/game.js visDelta).
+function decodeVis(raw, total, prev) {
   const src = raw instanceof Uint8Array ? raw
     : new Uint8Array(raw instanceof ArrayBuffer ? raw : raw.buffer || raw);
   if (src.length === 0) return new Uint8Array(total);
+  if (src[0] === 2) {
+    const out = prev && prev.length === total ? prev.slice() : new Uint8Array(total);
+    for (let i = 1, at = 0; i < src.length;) {
+      let q = 0, m = 1, b;
+      do { b = src[i++]; q += (b & 127) * m; m *= 128; } while (b & 128);
+      const v = q % 4, end = Math.min(total, at + Math.floor(q / 4));
+      if (v) for (; at < end; at++) out[at] ^= v;
+      at = end;
+    }
+    return out;
+  }
   if (src[0] === 0) return src.subarray(1);
   const out = new Uint8Array(total);
   let oi = 0;
@@ -168,17 +181,27 @@ function mergeById(arr, deltas, key) {
   }
 }
 
+// 부대의 행군로·자취는 바뀐 끝만 온다. 화면이 먼저 고쳐 놓은 값(정지 명령 등)에
+// 이어 붙이면 어긋나므로, 서버가 준 원본(_p, _t)을 따로 들고 거기에 잇는다.
+function growLists(d, cur) {
+  if (d.pathD) { const [k, ...add] = d.pathD; d.path = ((cur && cur._p) || []).slice(k).concat(add); delete d.pathD; }
+  if (d.trailD) { const [n, ...add] = d.trailD; d.trail = add.concat(((cur && cur._t) || []).slice(0, n)); delete d.trailD; }
+  if (d.path) d._p = d.path;
+  if (d.trail) d._t = d.trail;
+}
+
 function mergeSnapshot(msg) {
   if (msg.full || !state.gameView) {
     // 기준점이 없는데 델타만 왔다 — full 이 올 때까지 버린다 (재접속 직후 한두 개).
     if (!msg.full) return null;
+    for (const a of msg.armies || []) growLists(a, null);
     state.gameView = msg;
     return msg;
   }
   const v = state.gameView;
   for (const k of Object.keys(msg)) {
     if (k === "full") continue;
-    if (k === "armies") { mergeById(v.armies, msg.armies, "id"); continue; }
+    if (k === "armies") { const by = new Map(v.armies.map((a) => [a.id, a])); for (const d of msg.armies) growLists(d, by.get(d.id)); mergeById(v.armies, msg.armies, "id"); continue; }
     if (k === "cities") { mergeById(v.cities, msg.cities, "id"); continue; }
     if (k === "supplyLines") { mergeById(v.supplyLines, msg.supplyLines, "armyId"); continue; }
     if (k === "armiesGone") {
@@ -209,6 +232,7 @@ state.socket.on("game:state", (msg) => {
   // 다른 게임의 상태가 5Hz 로 번갈아 도착해 화면이 깜빡이고 진행이 멈춘 것처럼
   // 보인다. 서버에서도 방 정리로 막지만, 클라이언트도 스스로 걸러낸다.
   if (state.playerId && msg && msg.you && msg.you !== state.playerId) return;
+  const prevVis = state.gameView && state.gameView.vis;
   const view = mergeSnapshot(msg);
   if (!view) return;
 
@@ -240,7 +264,7 @@ state.socket.on("game:state", (msg) => {
   // 이미 디코드된 Uint8Array 를 다시 디코드하지 않도록, 이번 메시지에 실려 온
   // 경우에만 처리한다.
   if (msg.vis && view.map) {
-    view.vis = decodeVis(msg.vis, view.map.width * view.map.height);
+    view.vis = decodeVis(msg.vis, view.map.width * view.map.height, prevVis);
   }
   state.gameView = view;
   state.you = view.you;

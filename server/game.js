@@ -456,11 +456,12 @@ function createGame({ width, height, factions, botDifficulty, mode, deploy }) {
 
   // viewFor 는 이제 전체 스냅샷이 아니라 델타를 돌려준다. 첫 호출(또는 재접속·
   // 주기적 키프레임)에서만 full 스냅샷을 보낸다. 자세한 규칙은 diffView 주석 참고.
-  game.viewFor = function (playerId) {
+  // plain: 끝부분만 보내는 형식(pathD·trailD·시야 XOR)을 모르는 옛 화면에게 보낼 때
+  game.viewFor = function (playerId, plain) {
     const sentTiles = game._sentTilesTo.has(playerId);
     const view = buildView(game, playerId, !sentTiles);
     if (!sentTiles) game._sentTilesTo.add(playerId);
-    return diffView(game, playerId, view, !sentTiles);
+    return diffView(game, playerId, view, !sentTiles, plain);
   };
 
   // 재접속 시 클라이언트 캐시가 비어 있으므로 델타 기준점도 함께 버린다.
@@ -1692,8 +1693,8 @@ function buildView(game, playerId, includeTiles) {
       ? { width: w, height: h, palette: tilesEnc.palette, tilesIdx: tilesEnc.idx }
       : { width: w, height: h },
     factions: game.factions.map((f) => ({ ...f, eliminated: !!game.eliminated[f.id] })),
-    // vis is RLE-compressed (fog is contiguous): 500KB → ~5-30KB per snapshot.
-    vis: rleEncode(vis),
+    // 원본 그대로 넘긴다. 전체(RLE)로 보낼지 바뀐 칸만 보낼지는 diffView 가 정한다.
+    vis: Buffer.from(vis.buffer, vis.byteOffset, vis.length),
     armies: armiesView,
     cities: citiesView,
     empire: empView,
@@ -1731,7 +1732,7 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
       formation: a.formation, facing: Math.round((a.facing || 0) * 10) / 10,
       forming: (a.formingUntil || 0) > game.simTime,
       path: a.path.slice(0, 30), target: a.target,
-      footprint: tileFootprint(a.strength),
+      footprint: +tileFootprint(a.strength).toFixed(1),
       lastSupplyState: a.lastSupplyState,
       // 얕은 복사 — policy 객체는 정책 엔진이 제자리에서 고치기 때문에,
       // 참조를 그대로 실으면 델타 비교가 변화를 놓친다.
@@ -1776,7 +1777,7 @@ function serializeArmy(a, mine, game, playerId, ownCoords) {
     strength: showStr, state: a.state, fortLevel: a.fortLevel,
     // 진형과 방향은 전장에서 눈으로 보이는 것 — 적이라도 그대로 노출한다.
     formation: a.formation, facing: Math.round((a.facing || 0) * 10) / 10,
-    footprint: tileFootprint(a.strength),
+    footprint: +tileFootprint(a.strength).toFixed(1),
     trail: a.trail ? a.trail.slice(0, 6) : [],
     moveProgress: +a.moveProgress.toFixed(2),
     inCombat,
@@ -1832,6 +1833,20 @@ function ensureVoronoi(game) {
   game._voronoiCellMap = cellMap;
 }
 
+// 시야가 바뀐 칸만 보낸다: 지난번에 보낸 것과의 XOR 를 이어 붙인 길이로 적는다.
+// 머리글 2, 그 뒤로 (길이 << 2 | 값) 을 7비트씩 끊어 쓴 수의 나열. 부대가 한 칸
+// 걸으면 둥근 시야의 테두리만 바뀌므로 전체를 다시 보내는 것보다 훨씬 짧다.
+function visDelta(prev, cur) {
+  const out = [2], n = cur.length;
+  for (let i = 0; i < n;) {
+    const v = prev[i] ^ cur[i]; let j = i + 1;
+    while (j < n && (prev[j] ^ cur[j]) === v) j++;
+    if (!(v === 0 && j === n)) { let q = (j - i) * 4 + v; while (q > 127) { out.push(q % 128 + 128); q = Math.floor(q / 128); } out.push(q); }
+    i = j;
+  }
+  return Buffer.from(out);
+}
+
 // === 델타 전송 =============================================================
 // 스냅샷을 5Hz 로 통째로 보내면 플레이어 1명당 95~165 KB/s 가 나간다. 실측해
 // 보면 그 중 절반 이상이 cities(113개 × 145B)인데, 도시는 대부분 아무것도
@@ -1871,6 +1886,24 @@ function sameVal(a, b) {
   if (ka.length !== Object.keys(b).length) return false;
   for (const k of ka) if (!sameVal(a[k], b[k])) return false;
   return true;
+}
+
+// 행군로와 지나온 자취: 한 칸 걸을 때마다 앞이 빠지거나 앞에 붙을 뿐이다.
+// path  → pathD:  [앞에서 뺄 개수, 뒤에 붙을 점들...]
+// trail → trailD: [앞에서부터 남길 개수, 앞에 붙을 점들...]
+function shrinkLists(d, prev, cur) {
+  const P = prev.path, C = cur.path, T = prev.trail, U = cur.trail;
+  if (d.path && P && P.length && C.length) for (let k = 0; k <= Math.min(8, P.length - 1); k++) {
+    const keep = P.length - k;
+    if (keep > C.length || !sameVal(P[k], C[0]) || !sameVal(P.slice(k), C.slice(0, keep))) continue;
+    delete d.path; d.pathD = [k, ...C.slice(keep)]; break;
+  }
+  if (d.trail && T && T.length && U.length) for (let k = 0; k <= Math.min(8, U.length - 1); k++) {
+    const keep = Math.min(T.length, U.length - k);
+    if (keep !== U.length - k || !sameVal(U[k], T[0]) || !sameVal(U.slice(k), T.slice(0, keep))) continue;
+    delete d.trail; d.trailD = [keep, ...U.slice(0, k)]; break;
+  }
+  return d;
 }
 
 // 개체 하나의 변경 필드만 뽑아낸다. 처음 보는 개체면 통째로.
@@ -1913,16 +1946,6 @@ function stampEvents(game) {
   for (const e of game.events) if (e.seq === undefined) e.seq = ++game._evtSeq;
 }
 
-// vis 는 RLE Buffer 다. 구조 비교(sameVal)로는 인덱스를 다 훑게 되므로 memcmp 를 쓴다.
-function buffersEqual(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (Buffer.isBuffer(a) && Buffer.isBuffer(b)) return a.equals(b);
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 function newWireCache(simTime) {
   return {
     keyT: simTime,
@@ -1936,7 +1959,7 @@ function newWireCache(simTime) {
   };
 }
 
-function diffView(game, playerId, view, isFirst) {
+function diffView(game, playerId, view, isFirst, plain) {
   stampEvents(game);
   let w = game._wire.get(playerId);
   const nowMs = Date.now();
@@ -1969,7 +1992,8 @@ function diffView(game, playerId, view, isFirst) {
     w.sections.stratagems = view.stratagems;
     w.sections.empire = view.empire;
     w.sections.diplo = view.diplo;
-    w.vis = view.vis;
+    w.vis = Buffer.from(view.vis);      // 원본 버퍼는 다음 틱에 다시 쓰이므로 베껴 둔다
+    out.vis = rleEncode(view.vis);
     for (const a of view.armies) w.armies.set(a.id, a);
     for (const c of view.cities) w.cities.set(c.id, c);
     for (const l of view.supplyLines) w.lines.set(l.armyId, l);
@@ -1979,11 +2003,11 @@ function diffView(game, playerId, view, isFirst) {
     return out;
   }
 
-  // 시야 마스크: RLE 버퍼라 memcmp 한 번이면 비교가 끝난다. 부대가 안 움직이면
+  // 시야 마스크: memcmp 한 번이면 비교가 끝난다. 부대가 안 움직이면
   // 바뀌지 않으므로, 일시정지 중에는 이것만으로도 전송량이 0이 된다.
-  if (!buffersEqual(view.vis, w.vis)) {
-    out.vis = view.vis;
-    w.vis = view.vis;
+  if (!w.vis.equals(view.vis)) {
+    out.vis = plain ? rleEncode(view.vis) : visDelta(w.vis, view.vis);
+    view.vis.copy(w.vis);
     changed = true;
   }
   // 국고: 금/식량이 틱마다 1씩 오르므로 객체 비교로는 사실상 매번 재전송된다
@@ -2026,8 +2050,8 @@ function diffView(game, playerId, view, isFirst) {
   const seen = new Set();
   for (const a of view.armies) {
     seen.add(a.id);
-    const d = entityDelta(w.armies, a.id, a, "id");
-    if (d) armyDeltas.push(d);
+    const old = w.armies.get(a.id), d = entityDelta(w.armies, a.id, a, "id");
+    if (d) armyDeltas.push(old && !plain ? shrinkLists(d, old, a) : d);
   }
   const gone = [];
   for (const id of w.armies.keys()) if (!seen.has(id)) gone.push(id);

@@ -2,6 +2,8 @@
 
 const path = require("path");
 const http = require("http");
+const fs = require("fs");
+const crypto = require("crypto");
 const express = require("express");
 const { Server } = require("socket.io");
 
@@ -21,7 +23,7 @@ const io = new Server(server, {
   pingTimeout: 60000,
   // permessage-deflate. 기본은 꺼져 있는데, 최초 접속 스냅샷(지도 타일 ~1MB)과
   // 키프레임(도시 목록)이 반복 문자열 투성이라 압축이 특히 잘 듣는다.
-  // threshold 1KB — 일반 델타(수백 B)는 압축 오버헤드를 건너뛴다.
+  // 문맥을 이어 쓰는 연결에서는 ws 가 threshold 와 상관없이 작은 델타까지 압축한다.
   perMessageDeflate: { threshold: 1024 },
 });
 
@@ -29,9 +31,27 @@ const PUBLIC_DIR = path.join(__dirname, "..", "public");
 // HTML 셸만 매번 재검증시킨다. 스크립트는 ?v= 로 버전이 붙어 있어 캐시해도
 // 안전하지만, 셸이 캐시되면 "옛 index.html + 새 JS" 조합이 만들어져 새로 추가된
 // DOM 요소를 찾지 못한 UI 코드가 통째로 죽는다.
+//
+// 배포 환경에서는 파일 내용의 지문을 ?v= 로 붙여 1년 동안 다시 묻지 않게 한다.
+// 배포해도 내용이 바뀐 파일만 새로 받는다 (three.js 같은 큰 파일은 그대로 쓴다).
+// 지문이 맞지 않는 요청(배포가 바뀌는 순간 등)은 오래 담아 두지 않는다.
+const fileTag = new Map();
+if (process.env.RENDER || process.env.NODE_ENV === "production") {
+  const html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8")
+    .replace(/(src|href)="(\/(?:js|css|vendor)\/[^"?]+)(?:\?[^"]*)?"/g, (all, attr, url) => {
+      const file = path.join(PUBLIC_DIR, url);
+      if (!fs.existsSync(file)) return all;
+      const tag = crypto.createHash("sha1").update(fs.readFileSync(file)).digest("hex").slice(0, 10);
+      fileTag.set(file, tag);
+      return `${attr}="${url}?v=${tag}"`;
+    });
+  app.get(["/", "/index.html"], (_req, res) => res.set("Cache-Control", "no-cache").type("html").send(html));
+}
 app.use(express.static(PUBLIC_DIR, {
   setHeaders(res, filePath) {
+    const tag = fileTag.get(filePath);
     if (filePath.endsWith(".html")) res.setHeader("Cache-Control", "no-cache");
+    else if (tag && res.req.query.v === tag) res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
   },
 }));
 
@@ -65,6 +85,9 @@ const BOT_NAMES = [
 // Lobby + room state
 const rooms = new Map(); // roomId -> { id, players: [{id,name,faction,ready,socketId,isBot}], game, tickHandle }
 const socketRoom = new Map(); // socketId -> roomId
+
+// 배포 뒤에도 새로고침하지 않은 탭: 새 델타 형식을 모르므로 예전 형식으로 보낸다.
+const oldTab = (sock) => sock.handshake.query.wire !== "2";
 
 function publicRoomList() {
   return Array.from(rooms.values()).map((r) => ({
@@ -254,7 +277,7 @@ function startGame(room) {
         if (!sock) continue;
         // viewFor 는 델타를 돌려주고, 바뀐 게 없으면 null 이다 — 일시정지 중이거나
         // 아무 일도 없는 틱에서는 아예 보내지 않는다.
-        const delta = room.game.viewFor(p.id);
+        const delta = room.game.viewFor(p.id, oldTab(sock));
         if (delta) sock.emit("game:state", delta);
       }
     }
@@ -269,7 +292,7 @@ function startGame(room) {
         const sock = io.sockets.sockets.get(p.socketId);
         if (!sock) continue;
         room.game.resetWireFor(p.id);
-        const finalView = room.game.viewFor(p.id);
+        const finalView = room.game.viewFor(p.id, oldTab(sock));
         if (finalView) sock.emit("game:state", finalView);
       }
     }
@@ -500,7 +523,7 @@ io.on("connection", (socket) => {
       // 영원히 빈 화면이 된다.
       room.game.resetWireFor(player.id);
       socket.emit("game:start", { roomId });
-      socket.emit("game:state", room.game.viewFor(player.id));
+      socket.emit("game:state", room.game.viewFor(player.id, oldTab(socket)));
     }
   });
 
